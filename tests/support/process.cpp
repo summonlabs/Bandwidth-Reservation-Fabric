@@ -13,6 +13,7 @@
 #endif
 
 namespace brf::test {
+#ifdef _WIN32
 namespace {
 
 [[nodiscard]] std::string quote_argument(const std::string& value) {
@@ -30,7 +31,6 @@ namespace {
 
 }  // namespace
 
-#ifdef _WIN32
 
 Result<ChildProcess> ChildProcess::spawn(const std::string& executable,
                                          const std::vector<std::string>& arguments) {
@@ -246,7 +246,7 @@ void ChildProcess::adopt(ChildProcess&& other) noexcept {
   reaped_ = other.reaped_;
   buffer_ = std::move(other.buffer_);
   other.output_ = -1;
-  other.pid_ = -1;
+  other.pid_ = 0;
 }
 
 void ChildProcess::shutdown() noexcept {

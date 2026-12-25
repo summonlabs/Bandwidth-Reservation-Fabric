@@ -38,3 +38,13 @@ if(WIN32)
 endif()
 add_dependencies(brf_multiprocess_tests brf-coordinator brf-probe)
 add_test(NAME brf_multiprocess_tests COMMAND brf_multiprocess_tests)
+
+# One case for each documented promise that was once broken.
+foreach(part storage network admission lifecycle)
+  brf_add_test(brf_contract_${part}_tests contract_${part}_tests.cpp support/process.cpp)
+  target_compile_definitions(brf_contract_${part}_tests PRIVATE
+    BRF_COORDINATOR_EXECUTABLE="$<TARGET_FILE:brf-coordinator>"
+    BRF_PROBE_EXECUTABLE="$<TARGET_FILE:brf-probe>"
+    BRF_INSPECT_EXECUTABLE="$<TARGET_FILE:brf-inspect>")
+  add_dependencies(brf_contract_${part}_tests brf-coordinator brf-probe brf-inspect)
+endforeach()

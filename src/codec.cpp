@@ -272,7 +272,8 @@ void encode(Writer& w, const MaintenanceWindow& v) {
 Status decode(Reader& r, MaintenanceWindow& v) {
   Status s = decode(r, v.interval);
   if (!s) return s;
-  return read_string(r, v.reason, 256);
+  // Ingestion does not limit the text, so whatever a record can hold is read.
+  return read_string(r, v.reason, kMaxBlobBytes);
 }
 
 void encode(Writer& w, const ResourceCapacity& v) {
@@ -477,7 +478,11 @@ Status decode(Reader& r, RecurrenceSpec& v) {
   if (!s) return s;
   Result<std::uint32_t> count = r.u32();
   if (!count) return count.error();
-  if (count.value() > 4096) return make_error(ErrorCode::kCorrupt, "recurrence count out of range");
+  // The count of a recurrence that is not enabled is never used and therefore
+  // never checked at admission: it must not make a durable record unreadable.
+  if (v.enabled && count.value() > 4096) {
+    return make_error(ErrorCode::kCorrupt, "recurrence count out of range");
+  }
   v.count = count.value();
   return {};
 }
@@ -1061,7 +1066,7 @@ void encode(Writer& w, const CapacityMutation& v) {
 Status decode(Reader& r, CapacityMutation& v) {
   Status s = decode(r, v.snapshot);
   if (!s) return s;
-  return decode_list(r, v.withdrawals);
+  return decode_list(r, v.withdrawals, kMaxDurableItems);
 }
 
 void encode(Writer& w, const DurableRecord& v) {
@@ -1088,6 +1093,7 @@ void encode(Writer& w, const DurableRecord& v) {
       break;
     case RecordKind::kReservationState:
       encode(w, v.state);
+      if (v.state.recall_grace.ns != 0) encode(w, v.state.recall_grace);
       break;
     case RecordKind::kReservationApplicability:
       encode(w, v.applicability);
@@ -1128,7 +1134,16 @@ Status decode(Reader& r, DurableRecord& v) {
     case RecordKind::kReservationSeries:
       return decode(r, v.reservation);
     case RecordKind::kReservationState:
-      return decode(r, v.state);
+      s = decode(r, v.state);
+      if (!s) return s;
+      v.state.recall_grace = Duration{0};
+      if (r.exhausted()) return {};
+      s = decode(r, v.state.recall_grace);
+      if (!s) return s;
+      if (v.state.recall_grace.ns == 0) {
+        return make_error(ErrorCode::kCorrupt, "state mutation spells out an absent recall grace");
+      }
+      return {};
     case RecordKind::kReservationApplicability:
       return decode(r, v.applicability);
     case RecordKind::kAttemptOutcome:
@@ -1167,7 +1182,7 @@ Status decode(Reader& r, SnapshotCapacityEntry& v) {
   v.withdrawn = withdrawn.value();
   s = decode(r, v.withdrawn_at);
   if (!s) return s;
-  return decode_list(r, v.prior_generations);
+  return decode_list(r, v.prior_generations, kMaxDurableItems);
 }
 
 void encode(Writer& w, const SnapshotPathEntry& v) {
@@ -1188,7 +1203,7 @@ Status decode(Reader& r, SnapshotPathEntry& v) {
   Result<bool> retired = r.boolean();
   if (!retired) return retired.error();
   v.retired = retired.value();
-  return decode_list(r, v.prior_generations);
+  return decode_list(r, v.prior_generations, kMaxDurableItems);
 }
 
 void encode(Writer& w, const SnapshotPolicyEntry& v) {
@@ -1201,7 +1216,7 @@ Status decode(Reader& r, SnapshotPolicyEntry& v) {
   if (!s) return s;
   s = decode(r, v.ingested_at);
   if (!s) return s;
-  return decode_list(r, v.prior_generations);
+  return decode_list(r, v.prior_generations, kMaxDurableItems);
 }
 
 void encode(Writer& w, const SnapshotState& v) {
@@ -1219,6 +1234,10 @@ void encode(Writer& w, const SnapshotState& v) {
   encode_list(w, v.claimants);
   encode_list(w, v.overcommits);
   encode_list(w, v.retired);
+  w.fixed128(v.capacity_snapshot);
+  encode(w, v.capacity_generation);
+  w.fixed128(v.path_snapshot);
+  encode(w, v.path_generation);
 }
 Status decode(Reader& r, SnapshotState& v) {
   Status s = decode(r, v.epoch);
@@ -1228,27 +1247,40 @@ Status decode(Reader& r, SnapshotState& v) {
   v.coordinator_boot = boot.value();
   s = decode(r, v.sequence);
   if (!s) return s;
-  s = decode_list(r, v.capacity);
+  s = decode_list(r, v.capacity, kMaxDurableItems);
   if (!s) return s;
-  s = decode_list(r, v.paths);
+  s = decode_list(r, v.paths, kMaxDurableItems);
   if (!s) return s;
-  s = decode_list(r, v.policies);
+  s = decode_list(r, v.policies, kMaxDurableItems);
   if (!s) return s;
-  s = decode_list(r, v.reservations);
+  s = decode_list(r, v.reservations, kMaxDurableItems);
   if (!s) return s;
-  s = decode_list(r, v.series);
+  s = decode_list(r, v.series, kMaxDurableItems);
   if (!s) return s;
-  s = decode_list(r, v.edges);
+  s = decode_list(r, v.edges, kMaxDurableItems);
   if (!s) return s;
-  s = decode_list(r, v.attempts);
+  s = decode_list(r, v.attempts, kMaxDurableItems);
   if (!s) return s;
-  s = decode_list(r, v.fences);
+  s = decode_list(r, v.fences, kMaxDurableItems);
   if (!s) return s;
-  s = decode_list(r, v.claimants);
+  s = decode_list(r, v.claimants, kMaxDurableItems);
   if (!s) return s;
-  s = decode_list(r, v.overcommits);
+  s = decode_list(r, v.overcommits, kMaxDurableItems);
   if (!s) return s;
-  return decode_list(r, v.retired);
+  s = decode_list(r, v.retired, kMaxDurableItems);
+  if (!s) return s;
+  v.capacity_snapshot = CapacitySnapshotId{};
+  v.capacity_generation = CapacitySnapshotGeneration{};
+  v.path_snapshot = CapacitySnapshotId{};
+  v.path_generation = CapacitySnapshotGeneration{};
+  if (r.exhausted()) return {};  // Snapshots of version 1.0.0 end here.
+  s = decode(r, v.capacity_snapshot);
+  if (!s) return s;
+  s = decode(r, v.capacity_generation);
+  if (!s) return s;
+  s = decode(r, v.path_snapshot);
+  if (!s) return s;
+  return decode(r, v.path_generation);
 }
 
 // --- reports and results ----------------------------------------------------

@@ -75,6 +75,8 @@ struct Frame {
 /// total_length includes the 16-byte header, so a decoder can validate the
 /// declared size against the received bytes before allocating anything.
 inline constexpr std::size_t kFrameHeaderBytes = 16;
+/// The frame limit counts the header, so this is what is left for a payload.
+inline constexpr std::size_t kMaxPayloadBytes = kMaxFrameBytes - kFrameHeaderBytes;
 
 [[nodiscard]] std::string encode_frame(MessageType type, std::string_view payload);
 [[nodiscard]] Result<Frame> decode_frame(std::string_view bytes);
@@ -191,6 +193,9 @@ struct HoldReleaseRequest {
   HoldId id;
   HoldGeneration generation;
 };
+
+/// A hold query names one hold exactly as its release does.
+using HoldQueryRequest = HoldReleaseRequest;
 
 struct StatusResponse {
   AdmissionOutcome outcome = AdmissionOutcome::kCommittable;

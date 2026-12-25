@@ -99,8 +99,8 @@ enforces:
 
 The *effective consuming interval* of a record is
 `ReservationRecord::consuming_interval()`: the committed interval truncated at
-`recall_effective_at` when a recall is scheduled, so a pending recall frees
-capacity at the effect instant rather than at the interval end.
+`recall_effective_at` plus the recall grace when a recall is scheduled, so a
+pending recall frees capacity at the end of the grace rather than at the interval end.
 `interval_id_hex` is a deterministic textual identity of a canonical window.
 
 ## 4. Capacity closure
@@ -182,10 +182,12 @@ The order of operations in `create_locked` and `amend_locked` is:
 6. Project the durable fact into memory: state, records map, index entries,
    activation/expiry/recall queues, series registry, attempt registry.
 
-Step 5 can succeed and step 6 can still fail (index or maintenance error), so a
-returned error does not prove that nothing was committed. That ambiguity is why
-attempt reconciliation exists: the attempt record is stored inside the same durable
-record as the mutation it describes.
+Step 5 can succeed and step 6 can still fail (an index error), so a returned
+error does not prove that nothing was committed. That ambiguity is why attempt
+reconciliation exists: the attempt record is stored inside the same durable record
+as the mutation it describes. Retiring history and compacting the journal after
+step 6 never turn a durable commitment into an error: when they fail, a later
+commit repeats them.
 
 A `dry_run` stops after step 3 or 4, writes nothing, returns the same report
 shape, and leaves `stats().commits` unchanged.
@@ -242,7 +244,7 @@ invariant rather than an enforced one.
 
 `CapacityIndex` is keyed by resource name. Each resource owns three
 `IntervalCapacityIndex` structures — committed, provisional holds, and their
-combined sum — plus a `multimap<Timestamp, IndexEntry>` keyed by interval start,
+combined sum — plus a `map` of entries ordered by interval start, holder kind and holder id,
 a per-resource entry count, and a global map from `(kind, holder id, resource)`
 to that start timestamp. Reservations and holds share the index so a closure check
 cannot forget one of them, and one holder produces one entry per resource it
@@ -302,7 +304,7 @@ written to a temporary file, flushed, and atomically replaced (`MoveFileEx` with
 `MOVEFILE_WRITE_THROUGH` on Windows, `rename` elsewhere). A snapshot is a pure
 function of the record stream that produced it (`SnapshotState`), so
 snapshot-then-replay and replay-only recovery converge. After a successful snapshot
-the journal is rotated (closed, removed, reopened) and the in-memory record list is
+the journal is rotated (emptied in place) and the in-memory record list is
 cleared. Rotation is triggered when the journal grows past
 `compact_threshold_bytes` (8 MiB by default) on a successful create or amend, by
 `reconcile_lifecycle`, or explicitly through `compact()`.
@@ -338,8 +340,10 @@ being "restored".
 **Torn tail versus corruption.** A partial header or a truncated record body at the
 *end* of the journal is reported (`torn_tail_truncated`, `truncated_bytes`) and
 repaired by truncating the file to the end of the last complete record. A wrong
-magic, a failing CRC, an impossible length or a non-increasing sequence anywhere —
-including mid-file — is `kCorrupt` and refuses the open.
+magic, a failing CRC, an impossible or damaged length, a non-increasing sequence
+anywhere — including mid-file — or a sequence missing behind the snapshot is
+`kCorrupt` and refuses the open. So does durable state without its identity file. A
+file that exists but cannot be read is `kIo`, never treated as missing.
 
 ## 12. Implemented surface outside the core, and known gaps
 

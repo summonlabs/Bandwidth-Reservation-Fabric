@@ -123,6 +123,11 @@ class CapacityLedger {
   /// generations are retained for reporting but grant no new authority.
   [[nodiscard]] Status withdraw(const ResourceName& resource, Timestamp now);
 
+  /// Every resource a snapshot withdraws: the explicitly named ones, followed
+  /// by the live resources that a complete snapshot no longer declares.
+  [[nodiscard]] std::vector<ResourceName> withdrawn_by(const CapacitySnapshot& snapshot,
+                                                       const std::vector<ResourceName>& withdrawals) const;
+
   /// Snapshot restore only. Injects a previously durable entry without
   /// re-deriving authority: this is recovery, not ingestion, and it never runs
   /// on a live ledger without a preceding clear().

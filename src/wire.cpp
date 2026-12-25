@@ -120,6 +120,7 @@ Result<std::uint32_t> Reader::peek_count(std::size_t max_size) {
   if (length.value() > max_size) {
     return make_error(ErrorCode::kResourceExhausted, "collection length exceeds its bound");
   }
+  if (length.value() > remaining()) return truncated("a framed length");
   return length;
 }
 

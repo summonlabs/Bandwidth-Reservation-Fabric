@@ -4,11 +4,14 @@
 // brf-probe: a real client of the reservation fabric. Used by the multiprocess
 // proofs and by operators. Identities are derived deterministically from --seed
 // and printed, so a supervisor can fence exactly the incarnation it killed.
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "brf/brf.hpp"
@@ -61,9 +64,87 @@ struct Options {
     Result<std::uint64_t> seconds = brf::parse_uint64_decimal(text.substr(1));
     if (!seconds) return seconds.error();
     const brf::Timestamp now = brf::SystemClock{}.now();
+    if (seconds.value() > static_cast<std::uint64_t>((brf::kMaxTimestampNs - now.ns) / brf::kNsPerSecond)) {
+      return brf::make_error(brf::ErrorCode::kInvalidInterval, "the instant is beyond the fabric timeline");
+    }
     return brf::Timestamp{now.ns + static_cast<std::int64_t>(seconds.value()) * brf::kNsPerSecond};
   }
   return brf::parse_timestamp(text);
+}
+
+/// What each command understands. An option that a command does not know is
+/// refused: a mistyped --amount must not commit the default amount.
+[[nodiscard]] std::vector<std::string> options_of(const std::string& command) {
+  if (command == "hello" || command == "stats" || command == "pause") return {};
+  if (command == "seed") {
+    return {"--resource", "--capacity", "--headroom", "--policy", "--generation", "--resource-generation",
+            "--max-hold-ttl-seconds", "--withdraw", "--epoch"};
+  }
+  if (command == "commit" || command == "commit-then-hang") {
+    return {"--resource", "--amount", "--start", "--end", "--claimant", "--attempt", "--policy",
+            "--guarantee", "--id", "--epoch"};
+  }
+  if (command == "remaining") return {"--resource", "--start", "--end", "--epoch"};
+  if (command == "reconcile") return {"--attempt", "--epoch"};
+  if (command == "release") return {"--id", "--generation", "--claimant", "--attempt", "--epoch"};
+  if (command == "hold") {
+    return {"--resource", "--amount", "--start", "--end", "--ttl-seconds", "--claimant", "--attempt", "--epoch"};
+  }
+  if (command == "fence-session") return {"--boot", "--session", "--claimant", "--claimant-wide", "--epoch"};
+  return {"--epoch"};  // session-release
+}
+
+/// Checks every option before anything is sent, so that the commands below can
+/// rely on well-formed identities, names and numbers.
+[[nodiscard]] Status check_options(const Options& options) {
+  const std::vector<std::string> commands = {"hello",     "seed",    "commit",        "commit-then-hang",
+                                             "remaining", "release", "reconcile",     "hold",
+                                             "stats",     "pause",   "fence-session", "session-release"};
+  const auto refuse = [](const std::string& message) {
+    return Status(brf::make_error(brf::ErrorCode::kInvalidArgument, message));
+  };
+  if (std::find(commands.begin(), commands.end(), options.command) == commands.end()) {
+    return refuse("unknown command: " + options.command);
+  }
+  const std::vector<std::string> known = options_of(options.command);
+  for (std::size_t i = 0; i < options.arguments.size(); ++i) {
+    const std::string& name = options.arguments[i].first;
+    const std::string& value = options.arguments[i].second;
+    if (std::find(known.begin(), known.end(), name) == known.end()) {
+      return refuse(options.command + " does not know the option " + name);
+    }
+    for (std::size_t j = 0; j < i; ++j) {
+      if (options.arguments[j].first == name) return refuse(name + " is given twice");
+    }
+    bool valid = true;
+    if (name == "--claimant" || name == "--attempt" || name == "--id" || name == "--boot" ||
+        name == "--session") {
+      valid = brf::Identity128::from_hex(value).has_value();
+    } else if (name == "--resource" || name == "--withdraw") {
+      valid = brf::ResourceName::from_string(value).has_value();
+    } else if (name == "--policy") {
+      valid = brf::PolicyName::from_string(value).has_value();
+    } else if (name == "--epoch" || name == "--generation" || name == "--resource-generation") {
+      valid = brf::parse_uint64_decimal(value).has_value();
+    } else if (name == "--ttl-seconds" || name == "--max-hold-ttl-seconds") {
+      const Result<std::uint64_t> seconds = brf::parse_uint64_decimal(value);
+      valid = seconds.has_value() &&
+              seconds.value() <= static_cast<std::uint64_t>(brf::kMaxReservationSpanNs / brf::kNsPerSecond);
+    }
+    if (!valid) return refuse("bad value for " + name + ": '" + value + "'");
+  }
+  if (options.command == "release" && !has_argument(options, "--id")) {
+    return refuse("release needs --id");
+  }
+  if (has_argument(options, "--claimant-wide") && !has_argument(options, "--claimant")) {
+    return refuse("--claimant-wide needs the --claimant to fence");
+  }
+  return {};
+}
+
+[[nodiscard]] brf::Identity128 identity_argument(const Options& options, const char* name) {
+  const std::string text = argument(options, name);
+  return text.empty() ? brf::Identity128{} : brf::Identity128::from_hex(text).value();
 }
 
 [[nodiscard]] brf::Identity128 seed_identity(std::uint64_t seed) {
@@ -120,7 +201,27 @@ void print_identity(const Options& options) {
                                                    const std::string& payload) {
   Status sent = socket.write_frame(type, payload);
   if (!sent) return sent.error();
-  return socket.read_frame(brf::protocol::kMaxFrameBytes);
+  Result<brf::protocol::Frame> answer = socket.read_frame(brf::protocol::kMaxFrameBytes);
+  const brf::protocol::MessageType expected = type == brf::protocol::MessageType::kHello
+                                                  ? brf::protocol::MessageType::kHelloAck
+                                                  : brf::protocol::MessageType::kOk;
+  if (answer && answer.value().type != expected &&
+      answer.value().type != brf::protocol::MessageType::kError) {
+    return brf::make_error(brf::ErrorCode::kCorrupt, "the coordinator answered with an unexpected message");
+  }
+  return answer;
+}
+
+/// Decodes one whole answer; an answer with bytes left over is not understood.
+template <class Response>
+[[nodiscard]] Status decode_answer(const brf::protocol::Frame& frame, Response& response) {
+  brf::Reader reader(frame.payload);
+  Status decoded = brf::protocol::decode(reader, response);
+  if (!decoded) return decoded;
+  if (!reader.exhausted()) {
+    return brf::make_error(brf::ErrorCode::kCorrupt, "the answer has trailing bytes");
+  }
+  return {};
 }
 
 [[nodiscard]] Result<brf::protocol::HelloResponse> hello(brf::TcpSocket& socket) {
@@ -133,49 +234,63 @@ void print_identity(const Options& options) {
       request(socket, brf::protocol::MessageType::kHello, writer.take());
   if (!frame) return frame.error();
   if (frame.value().type != brf::protocol::MessageType::kHelloAck) {
-    return brf::make_error(brf::ErrorCode::kInternal, "coordinator refused the handshake");
+    brf::protocol::ErrorResponse refusal;
+    if (!decode_answer(frame.value(), refusal)) {
+      return brf::make_error(brf::ErrorCode::kCorrupt, "undecodable error frame");
+    }
+    return brf::make_error(refusal.code, std::string(brf::to_string(refusal.code)) + " " + refusal.message);
   }
-  brf::Reader reader(frame.value().payload);
   brf::protocol::HelloResponse response;
-  Status decoded = brf::protocol::decode(reader, response);
+  Status decoded = decode_answer(frame.value(), response);
   if (!decoded) return decoded.error();
   return response;
 }
 
 [[nodiscard]] int report_error(const brf::protocol::Frame& frame) {
-  brf::Reader reader(frame.payload);
   brf::protocol::ErrorResponse response;
-  Status decoded = brf::protocol::decode(reader, response);
+  Status decoded = decode_answer(frame, response);
   if (!decoded) return fail("undecodable error frame");
   return fail(std::string(brf::to_string(response.code)) + " " + response.message);
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
+[[nodiscard]] int run(int argc, char** argv) {
   Options options;
+  bool port_given = false;
+  bool seed_given = false;
   for (int i = 1; i < argc; ++i) {
     const std::string token = argv[i];
     if (token == "--help") {
       std::printf(
           "brf-probe --port <n> --seed <n> <command> [--key value ...]\n"
           "commands: hello, seed, commit, commit-then-hang, remaining, reconcile, release, hold,\n"
-          "          fence-session, stats, pause\n");
+          "          fence-session, session-release, stats, pause\n");
       return 0;
     }
-    if (token == "--port" && i + 1 < argc) {
-      options.port = static_cast<std::uint16_t>(std::stoi(argv[++i]));
-      continue;
-    }
-    if (token == "--seed" && i + 1 < argc) {
-      options.seed = static_cast<std::uint64_t>(std::stoull(argv[++i]));
+    if (token == "--claimant-wide") {
+      options.arguments.emplace_back(token, "1");
       continue;
     }
     if (token.size() > 2 && token[0] == '-' && token[1] == '-') {
-      if (i + 1 < argc && argv[i + 1][0] != '-') {
-        options.arguments.emplace_back(token, argv[++i]);
+      const std::string value = i + 1 < argc ? argv[i + 1] : "--";
+      if (value.empty() || (value.size() > 1 && value[0] == '-' && value[1] == '-')) {
+        return fail(token + " needs a value");
+      }
+      ++i;
+      if (token != "--port" && token != "--seed") {
+        options.arguments.emplace_back(token, value);
+        continue;
+      }
+      bool& given = token == "--port" ? port_given : seed_given;
+      if (given) return fail(token + " is given twice");
+      given = true;
+      const Result<std::uint64_t> number = brf::parse_uint64_decimal(value);
+      if (!number || (token == "--port" && number.value() > 65535)) {
+        return fail("bad value for " + token + ": '" + value + "'");
+      }
+      if (token == "--port") {
+        options.port = static_cast<std::uint16_t>(number.value());
       } else {
-        options.arguments.emplace_back(token, "1");
+        options.seed = number.value();
       }
       continue;
     }
@@ -188,6 +303,8 @@ int main(int argc, char** argv) {
   if (options.port == 0 || options.command.empty()) {
     return fail("--port and a command are required");
   }
+  Status understood = check_options(options);
+  if (!understood) return fail(understood.error().message);
   print_identity(options);
 
   Result<brf::TcpSocket> socket = connect(options);
@@ -311,11 +428,11 @@ int main(int argc, char** argv) {
     if (frame.value().type == brf::protocol::MessageType::kError) {
       return report_error(frame.value());
     }
-    brf::Reader reader(frame.value().payload);
     brf::protocol::CommitResponse response;
-    Status decoded = brf::protocol::decode(reader, response);
+    Status decoded = decode_answer(frame.value(), response);
     if (!decoded) return fail("undecodable commit response");
-    if (options.command == "commit-then-hang") {
+    // Only a commitment is durable: a refusal is reported like that of commit.
+    if (options.command == "commit-then-hang" && brf::outcome_is_acceptance(response.outcome)) {
       // The durable commit has been acknowledged by the coordinator, but the
       // caller of this process never learns the outcome: it is killed here.
       // Reconciliation by attempt identity is the only correct recovery.
@@ -353,10 +470,12 @@ int main(int argc, char** argv) {
     if (frame.value().type == brf::protocol::MessageType::kError) {
       return report_error(frame.value());
     }
-    brf::Reader reader(frame.value().payload);
     brf::protocol::RemainingResponse response;
-    Status decoded = brf::protocol::decode(reader, response);
+    Status decoded = decode_answer(frame.value(), response);
     if (!decoded) return fail("undecodable remaining response");
+    if (!brf::outcome_is_acceptance(response.outcome)) {
+      return fail(std::string(brf::to_string(response.outcome)) + " " + response.message);
+    }
     for (const brf::RemainingCapacity& entry : response.resources) {
       std::printf("OK remaining resource=%s generation=%s ceiling=%lld committed=%lld holds=%lld "
                   "remaining=%lld emergency=%d\n",
@@ -385,9 +504,8 @@ int main(int argc, char** argv) {
     if (frame.value().type == brf::protocol::MessageType::kError) {
       return report_error(frame.value());
     }
-    brf::Reader reader(frame.value().payload);
     brf::protocol::ReconciliationResponse response;
-    Status decoded = brf::protocol::decode(reader, response);
+    Status decoded = decode_answer(frame.value(), response);
     if (!decoded) return fail("undecodable reconciliation response");
     std::printf("OK reconcile known=%d committed=%d outcome=%s id=%s generation=%s note=%s\n",
                 response.reconciliation.known ? 1 : 0, response.reconciliation.committed ? 1 : 0,
@@ -400,9 +518,15 @@ int main(int argc, char** argv) {
 
   if (options.command == "release") {
     brf::protocol::ReservationRefRequest reference;
-    reference.context = make_context(options, epoch, {}, {});
-    reference.id = brf::Identity128::from_hex(argument(options, "--id")).value();
+    reference.context =
+        make_context(options, epoch, argument(options, "--claimant"), argument(options, "--attempt"));
+    reference.id = identity_argument(options, "--id");
     reference.generation = brf::ReservationGeneration(std::stoull(argument(options, "--generation", "1")));
+    if (!has_argument(options, "--attempt")) {
+      // A release is an attempt of its own, not a repetition of the commit.
+      reference.context.attempt =
+          brf::Identity128::derive(reference.id, reference.generation.value() ^ 0x52454C45ULL);
+    }
     brf::Writer writer(256);
     brf::protocol::encode(writer, reference);
     Result<brf::protocol::Frame> frame =
@@ -411,9 +535,8 @@ int main(int argc, char** argv) {
     if (frame.value().type == brf::protocol::MessageType::kError) {
       return report_error(frame.value());
     }
-    brf::Reader reader(frame.value().payload);
     brf::protocol::LifecycleResponse response;
-    Status decoded = brf::protocol::decode(reader, response);
+    Status decoded = decode_answer(frame.value(), response);
     if (!decoded) return fail("undecodable release response");
     std::printf("OK release state=%s replayed=%d\n", brf::to_string(response.result.record.state),
                 response.result.replayed ? 1 : 0);
@@ -422,7 +545,12 @@ int main(int argc, char** argv) {
 
   if (options.command == "hold") {
     brf::protocol::HoldAcquireRequest hold;
-    hold.context = make_context(options, epoch, {}, {});
+    hold.context =
+        make_context(options, epoch, argument(options, "--claimant"), argument(options, "--attempt"));
+    if (!has_argument(options, "--attempt")) {
+      // A hold is an attempt of its own, not a repetition of the commit.
+      hold.context.attempt = brf::Identity128::derive(hold.context.attempt, 0x48415454ULL);
+    }
     const std::string resource = argument(options, "--resource", "r1");
     Result<std::int64_t> amount = parse_amount(argument(options, "--amount", "1000000000"));
     if (!amount) return fail("bad amount: " + amount.error().message);
@@ -446,9 +574,8 @@ int main(int argc, char** argv) {
     if (frame.value().type == brf::protocol::MessageType::kError) {
       return report_error(frame.value());
     }
-    brf::Reader reader(frame.value().payload);
     brf::protocol::HoldResponse response;
-    Status decoded = brf::protocol::decode(reader, response);
+    Status decoded = decode_answer(frame.value(), response);
     if (!decoded) return fail("undecodable hold response");
     std::printf("OK hold id=%s generation=%s\n", response.hold.id.to_hex().c_str(),
                 brf::to_string(response.hold.generation).c_str());
@@ -459,8 +586,10 @@ int main(int argc, char** argv) {
     brf::protocol::FenceRequest fence;
     fence.context = make_context(options, epoch, {}, {});
     fence.context.actor = brf::ActorName::from_string("brf-operator").value();
-    fence.boot = brf::Identity128::from_hex(argument(options, "--boot")).value();
-    fence.session = brf::Identity128::from_hex(argument(options, "--session")).value();
+    fence.boot = identity_argument(options, "--boot");
+    fence.session = identity_argument(options, "--session");
+    fence.claimant = identity_argument(options, "--claimant");
+    fence.claimant_generation = fence.context.claimant_generation;
     fence.claimant_wide = has_argument(options, "--claimant-wide");
     brf::Writer writer(256);
     brf::protocol::encode(writer, fence);
@@ -499,9 +628,8 @@ int main(int argc, char** argv) {
     if (frame.value().type == brf::protocol::MessageType::kError) {
       return report_error(frame.value());
     }
-    brf::Reader reader(frame.value().payload);
     brf::protocol::StatsResponse response;
-    Status decoded = brf::protocol::decode(reader, response);
+    Status decoded = decode_answer(frame.value(), response);
     if (!decoded) return fail("undecodable stats response");
     std::printf("OK stats epoch=%s commits=%llu rejections=%llu replayed=%llu releases=%llu "
                 "expiries=%llu records=%llu tracked=%llu holds=%llu\n",
@@ -527,4 +655,16 @@ int main(int argc, char** argv) {
   }
 
   return fail("unknown command: " + options.command);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const int code = run(argc, argv);
+  // A result that never reached the caller is not a success.
+  if (std::fflush(stdout) != 0 || std::ferror(stdout) != 0) {
+    std::fprintf(stderr, "brf-probe: the output could not be written\n");
+    return code == 0 ? 1 : code;
+  }
+  return code;
 }

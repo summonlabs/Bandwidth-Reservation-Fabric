@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -324,7 +325,9 @@ BRF_TEST(adversarial, coordinator_refuses_a_corrupt_store) {
   const std::string path = fixture.directory_.str() + "/fabric.brfjournal";
   {
     std::ifstream stream(path, std::ios::binary);
-    std::string bytes((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    std::ostringstream content;
+    content << stream.rdbuf();
+    std::string bytes = content.str();
     BRF_REQUIRE(bytes.size() > 40);
     bytes[30] = static_cast<char>(bytes[30] ^ 0xFF);
     std::ofstream out(path, std::ios::binary | std::ios::trunc);

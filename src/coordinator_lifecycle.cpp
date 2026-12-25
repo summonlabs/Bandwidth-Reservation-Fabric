@@ -17,17 +17,23 @@ namespace {
   return !(now < window.start) && now < window.end;
 }
 
-[[nodiscard]] AdmissionReport to_report(const detail::Assessment& assessment) {
-  AdmissionReport report;
-  report.outcome = assessment.outcome;
-  report.explanation = assessment.explanation;
-  report.resources = assessment.deltas;
-  report.conflicts = assessment.conflicts;
-  report.preemption_plan = assessment.victims;
-  report.preemption_plan_generations = assessment.victim_generations;
-  report.preemption_planned = assessment.preemption_planned;
-  report.applicability_reason = assessment.reason;
-  return report;
+/// Canonical fingerprint of one lifecycle request: an attempt identity stands
+/// for exactly this operation on exactly this reservation generation.
+[[nodiscard]] Identity128 lifecycle_fingerprint(const char* operation, const ReservationId& id,
+                                                ReservationGeneration generation,
+                                                const std::string& arguments = std::string()) {
+  return fingerprint128(std::string(operation) + "|" + id.to_hex() + "|" + to_decimal(generation.value()) +
+                        "|" + arguments);
+}
+
+/// What version 1.0.0 stored for the same requests: the state that was reached.
+[[nodiscard]] Identity128 state_fingerprint(const ReservationId& id, ReservationGeneration generation,
+                                            ReservationState target) {
+  return lifecycle_fingerprint("state", id, generation, to_decimal(static_cast<std::uint64_t>(target)));
+}
+
+[[nodiscard]] Error attempt_conflict() {
+  return make_error(ErrorCode::kConflict, "attempt identity was already used for a different request");
 }
 
 }  // namespace
@@ -39,8 +45,10 @@ Status ReservationCoordinator::Impl::transition_locked(ReservationRecord& record
                                                        Timestamp at, const std::string& reason,
                                                        const codec::RequestContext& context,
                                                        Timestamp recall_effective_at,
-                                                       detail::AttemptRecord* attempt_out) {
+                                                       detail::AttemptRecord* attempt_out,
+                                                       Duration recall_grace) {
   const ReservationState previous = record.state;
+  const DurableSequence predicted(store->last_sequence() + 1);
   codec::DurableRecord durable;
   durable.kind = RecordKind::kReservationState;
   durable.state.id = record.id;
@@ -49,16 +57,19 @@ Status ReservationCoordinator::Impl::transition_locked(ReservationRecord& record
   durable.state.to_state = target;
   durable.state.at = at;
   durable.state.reason = sanitize_reason(reason);
+  durable.state.provenance = make_provenance_locked(context, predicted, at);
   durable.state.recall_effective_at = recall_effective_at;
+  durable.state.recall_grace = recall_grace;
   if (!context.attempt.is_nil()) {
     durable.state.has_attempt = true;
     durable.state.attempt.attempt = context.attempt;
-    durable.state.attempt.fingerprint =
-        fingerprint128(std::string("state|") + record.id.to_hex() + "|" + to_decimal(record.generation.value()) +
-                       "|" + to_decimal(static_cast<std::uint64_t>(target)));
+    durable.state.attempt.fingerprint = attempt_out != nullptr && !attempt_out->fingerprint.is_nil()
+                                            ? attempt_out->fingerprint
+                                            : state_fingerprint(record.id, record.generation, target);
     durable.state.attempt.outcome = AdmissionOutcome::kCommittable;
     durable.state.attempt.reservation = record.id;
     durable.state.attempt.generation = record.generation;
+    durable.state.attempt.result_sequence = predicted;
     durable.state.attempt.claimant = record.terms.claimant;
     durable.state.attempt.at = at;
   }
@@ -67,11 +78,13 @@ Status ReservationCoordinator::Impl::transition_locked(ReservationRecord& record
 
   if (recall_effective_at.ns > 0) {
     record.recall_effective_at = recall_effective_at;
+    record.recall_grace = recall_grace;
   }
-  set_state_locked(record, target, at, reason, make_provenance_locked(context, sequence.value(), at));
+  if (target == ReservationState::kActive) record.activated_at = at;
+  set_state_locked(record, target, at, reason, durable.state.provenance);
   record.sequence = sequence.value();
-  Status synced = target == ReservationState::kRecallPending ? update_index_locked(record)
-                                                             : sync_index_locked(record);
+  // The index entry carries the state and the consuming interval: both moved.
+  Status synced = consumes_capacity(target) ? update_index_locked(record) : sync_index_locked(record);
   if (!synced) return synced;
   sync_queues_locked(record);
   if (attempt_out != nullptr && !context.attempt.is_nil()) {
@@ -117,12 +130,15 @@ Status ReservationCoordinator::Impl::reconcile_locked(Timestamp now) {
     if (it == records.end()) continue;
     ReservationRecord& record = it->second;
 
-    if (record.state == ReservationState::kRecallPending && record.recall_effective_at.ns > 0 &&
-        !(now < record.recall_effective_at)) {
+    if (record.state == ReservationState::kRecallPending && record.recall_effective_at.ns > 0) {
+      // The commitment keeps consuming through the grace, so the recall is
+      // complete at the end of the grace and not at the effect instant.
+      const Interval window = record.consuming_interval();
+      const Timestamp due = window.empty() ? record.recall_effective_at : window.end;
+      if (now < due) continue;
       Status transitioned = transition_locked(record, ReservationState::kRevoked, now,
                                               "recall effect reached", context, Timestamp{}, nullptr);
       if (!transitioned) return transitioned;
-      ++stats.recalls;
       ++stats.revocations;
       continue;
     }
@@ -132,7 +148,7 @@ Status ReservationCoordinator::Impl::reconcile_locked(Timestamp now) {
                                               context, Timestamp{}, nullptr);
       if (!transitioned) return transitioned;
     }
-    if (record.consumes()) {
+    if (consumes_capacity(record.state)) {
       const Interval window = record.consuming_interval();
       if (window.empty() || !(now < window.end)) {
         const bool recall_pending = record.state == ReservationState::kRecallPending;
@@ -144,7 +160,6 @@ Status ReservationCoordinator::Impl::reconcile_locked(Timestamp now) {
         Status transitioned = transition_locked(record, target, now, reason, context, Timestamp{}, nullptr);
         if (!transitioned) return transitioned;
         if (recall_pending) {
-          ++stats.recalls;
           ++stats.revocations;
         } else {
           ++stats.expiries;
@@ -194,16 +209,7 @@ Status ReservationCoordinator::Impl::release_terminal_history_locked(Timestamp n
   Result<DurableSequence> appended = append_locked(durable);
   if (!appended) return appended.error();
   for (std::size_t i = 0; i < durable.retire.ids.size(); ++i) {
-    const detail::ReservationKey key{durable.retire.ids[i], durable.retire.generations[i]};
-    auto it = records.find(key);
-    if (it == records.end()) continue;
-    ReservationRecord archived = it->second;
-    archived.state = ReservationState::kRetired;
-    archived.state_changed_at = now;
-    archived.state_reason = "retired from live history into the archival record set";
-    retired[key.id] = archived;
-    records.erase(it);
-    if (history_count > 0) --history_count;
+    archive_record_locked({durable.retire.ids[i], durable.retire.generations[i]}, now);
   }
   return {};
 }
@@ -219,7 +225,7 @@ Status ReservationCoordinator::Impl::detect_overcommit_locked(const ResourceName
       entry->withdrawn ? Bandwidth{0} : entry->capacity.committable_ceiling();
 
   // Capacity that is counted against a live generation.
-  Bandwidth peak = index.peak_committed(resource, horizon);
+  Bandwidth peak = index.peak_combined(resource, horizon);
 
   // Obligations bound to a generation that is no longer live are still
   // obligations. They are never discarded silently: when the resource has been
@@ -239,11 +245,10 @@ Status ReservationCoordinator::Impl::detect_overcommit_locked(const ResourceName
         if (!ledger.is_current(ref)) live = false;
       }
       if (!bound) continue;
-      if (live) continue;
       const Interval window = record.consuming_interval();
       if (window.empty()) continue;
       outstanding.add(window, record.terms.amount);
-      any_stale = true;
+      any_stale = any_stale || !live;
     }
     if (any_stale) {
       const Bandwidth stale_peak = outstanding.peak(horizon);
@@ -299,6 +304,22 @@ Status ReservationCoordinator::Impl::detect_overcommit_locked(const ResourceName
 // ---------------------------------------------------------------------------
 // Applicability and revalidation
 // ---------------------------------------------------------------------------
+std::vector<detail::ReservationKey> ReservationCoordinator::Impl::policy_affected_locked(
+    const PolicyRecord& record) const {
+  std::vector<detail::ReservationKey> affected;
+  const PolicyRecord* previous = policies.current(record.name);
+  if (previous != nullptr && !record.materially_differs(*previous)) return affected;
+  for (const auto& pair : records) {
+    const ReservationRecord& bound = pair.second;
+    // A binding an operator declared unusable stays unusable.
+    if (is_terminal(bound.state) || bound.applicability == Applicability::kStale) continue;
+    if (bound.authority.policy == record.name && bound.authority.policy_generation != record.generation) {
+      affected.push_back(pair.first);
+    }
+  }
+  return affected;
+}
+
 Status ReservationCoordinator::Impl::refresh_applicability_locked(Timestamp now, bool auto_revalidate) {
   std::vector<detail::ReservationKey> live;
   for (const auto& pair : records) {
@@ -308,6 +329,13 @@ Status ReservationCoordinator::Impl::refresh_applicability_locked(Timestamp now,
     auto it = records.find(key);
     if (it == records.end()) continue;
     ReservationRecord& record = it->second;
+    // An operator declared this binding unusable; only an explicit revalidation
+    // gives it authority again.
+    if (record.applicability == Applicability::kStale) continue;
+    // The ledger says nothing about the policy: a reservation whose policy was
+    // materially replaced stays marked until it is revalidated.
+    const bool policy_replaced = record.applicability != Applicability::kCurrent &&
+                                 record.applicability_reason == ApplicabilityReason::kPolicyMaterialChange;
     bool current = true;
     ApplicabilityReason reason = ApplicabilityReason::kCurrent;
     for (const ResourceRef& ref : record.authority.resources) {
@@ -323,7 +351,7 @@ Status ReservationCoordinator::Impl::refresh_applicability_locked(Timestamp now,
         break;
       }
     }
-    if (current && record.authority.path_generation.value() != 0) {
+    if (current && record.terms.binding_kind == BindingKind::kPath) {
       const PathAuthorityTable::Entry* path = paths.find(record.terms.path);
       if (path == nullptr || path->retired) {
         current = false;
@@ -346,7 +374,7 @@ Status ReservationCoordinator::Impl::refresh_applicability_locked(Timestamp now,
       }
     }
     if (current) {
-      if (record.applicability != Applicability::kCurrent) {
+      if (record.applicability != Applicability::kCurrent && !policy_replaced) {
         Status marked =
             mark_applicability_locked(record, Applicability::kCurrent, ApplicabilityReason::kCurrent, now);
         if (!marked) return marked;
@@ -365,9 +393,10 @@ Status ReservationCoordinator::Impl::refresh_applicability_locked(Timestamp now,
         context.reason = "policy-permitted revalidation";
         Status revalidated = auto_revalidate_record_locked(record, reason, now, context);
         if (!revalidated) return revalidated;
-        if (record.applicability == Applicability::kCurrent) continue;
+        if (is_terminal(record.state)) continue;  // Superseded by its revalidated successor.
       }
     }
+    if (policy_replaced) continue;
     Status marked = mark_applicability_locked(record, Applicability::kRevalidationRequired, reason, now);
     if (!marked) return marked;
   }
@@ -387,7 +416,9 @@ Status ReservationCoordinator::Impl::auto_revalidate_record_locked(ReservationRe
   const PolicyRecord& policy = policy_for_locked(record.authority.policy.empty() ? terms.policy
                                                                                : record.authority.policy,
                                                 &note);
-  const Interval window = record.terms.interval;
+  // A recall survives the revalidation: the successor inherits it.
+  const bool recall_pending = record.state == ReservationState::kRecallPending;
+  const Interval window = recall_pending ? record.consuming_interval() : record.terms.interval;
   Suspension suspension(*this);
   Status suspended = suspension.suspend(record);
   if (!suspended) return suspended;
@@ -417,7 +448,9 @@ Status ReservationCoordinator::Impl::auto_revalidate_record_locked(ReservationRe
   successor.predecessor_generation = record.generation;
   successor.applicability = Applicability::kCurrent;
   successor.applicability_reason = ApplicabilityReason::kCurrent;
-  successor.state = commits_as_active(now, window) ? ReservationState::kActive : ReservationState::kCommitted;
+  if (!recall_pending) {
+    successor.state = commits_as_active(now, window) ? ReservationState::kActive : ReservationState::kCommitted;
+  }
   if (successor.state == ReservationState::kActive && successor.activated_at.ns == 0) {
     successor.activated_at = now;
   }
@@ -436,6 +469,17 @@ Status ReservationCoordinator::Impl::auto_revalidate_record_locked(ReservationRe
   mutation.edge.recorded_at = now;
   mutation.edge.sequence = predicted;
   mutation.edge.reason = "revalidated against authoritative generations";
+  if (!context.attempt.is_nil()) {
+    mutation.has_attempt = true;
+    mutation.attempt.attempt = context.attempt;
+    mutation.attempt.fingerprint = lifecycle_fingerprint("revalidate", record.id, record.generation);
+    mutation.attempt.outcome = AdmissionOutcome::kCommittable;
+    mutation.attempt.reservation = successor.id;
+    mutation.attempt.generation = successor.generation;
+    mutation.attempt.result_sequence = predicted;
+    mutation.attempt.claimant = terms.claimant;
+    mutation.attempt.at = now;
+  }
 
   codec::DurableRecord durable;
   durable.kind = RecordKind::kReservationAmend;
@@ -456,8 +500,20 @@ Status ReservationCoordinator::Impl::auto_revalidate_record_locked(ReservationRe
   if (!synced) return synced;
   sync_queues_locked(successor);
   suspension.keep();
+  if (mutation.has_attempt) {
+    detail::AttemptRecord attempt;
+    attempt.attempt = mutation.attempt.attempt;
+    attempt.fingerprint = mutation.attempt.fingerprint;
+    attempt.outcome = mutation.attempt.outcome;
+    attempt.reservation = mutation.attempt.reservation;
+    attempt.generation = mutation.attempt.generation;
+    attempt.sequence = predicted;
+    attempt.claimant = mutation.attempt.claimant;
+    attempt.at = now;
+    remember_attempt_locked(attempt);
+  }
   ++stats.revalidations;
-  return {};
+  return record_overcommit_locked(binding.value(), policy, now);
 }
 
 // ---------------------------------------------------------------------------
@@ -470,20 +526,33 @@ Result<LifecycleResult> ReservationCoordinator::Impl::release_locked(const codec
   Status valid = validate_context_locked(context, /*require_attempt=*/true);
   if (!valid) return valid.error();
   ReservationRecord* record = find_record_locked(id, generation);
-  if (record == nullptr) {
+  const ReservationRecord* known = record != nullptr ? record : archived_record_locked(id, generation);
+  if (known == nullptr) {
     return make_error(ErrorCode::kNotFound, "the reservation generation to release does not exist");
   }
-  if (!context.claimant.is_nil() && !(context.claimant == record->terms.claimant)) {
+  if (!(context.claimant == known->terms.claimant)) {
     return make_error(ErrorCode::kAuthorityRequired, "only the owning claimant may release a reservation");
   }
-  if (!context.claimant.is_nil()) {
-    Status claimant_ok = ensure_claimant_locked(context.claimant, context.claimant_generation, now);
-    if (!claimant_ok) return claimant_ok.error();
+  Status claimant_ok = ensure_claimant_locked(context.claimant, context.claimant_generation, now);
+  if (!claimant_ok) return claimant_ok.error();
+  LifecycleResult result;
+  const Identity128 fingerprint = lifecycle_fingerprint("release", id, generation);
+  if (const detail::AttemptRecord* previous = find_attempt_locked(context.attempt)) {
+    if (!(previous->fingerprint == fingerprint) &&
+        !(previous->fingerprint == state_fingerprint(id, generation, ReservationState::kReleased))) {
+      return attempt_conflict();
+    }
+    ++stats.replayed_attempts;
+    result.record = *known;
+    result.replayed = true;
+    return result;
+  }
+  if (record == nullptr) {
+    return make_error(ErrorCode::kIllegalTransition, "a reservation in state RETIRED cannot be released");
   }
   Status reconciled = reconcile_locked(now);
   if (!reconciled) return reconciled.error();
 
-  LifecycleResult result;
   if (record->state == ReservationState::kReleased) {
     // Idempotent: a repeated release never frees capacity twice.
     result.record = *record;
@@ -495,6 +564,7 @@ Result<LifecycleResult> ReservationCoordinator::Impl::release_locked(const codec
                       std::string("a reservation in state ") + to_string(record->state) + " cannot be released");
   }
   detail::AttemptRecord attempt;
+  attempt.fingerprint = fingerprint;
   const std::string reason = context.reason.empty() ? "released by claimant" : context.reason;
   Status transitioned = transition_locked(*record, ReservationState::kReleased, now, reason, context,
                                           Timestamp{}, &attempt);
@@ -514,17 +584,31 @@ Result<LifecycleResult> ReservationCoordinator::Impl::recall_locked(const codec:
   const Timestamp now = now_locked();
   Status valid = validate_context_locked(context, /*require_attempt=*/true);
   if (!valid) return valid.error();
+  if (grace.ns < 0 || grace.ns > kMaxReservationSpanNs) {
+    return make_error(ErrorCode::kInvalidInterval, "recall grace is out of range");
+  }
   ReservationRecord* record = find_record_locked(id, generation);
-  if (record == nullptr) {
+  const ReservationRecord* known = record != nullptr ? record : archived_record_locked(id, generation);
+  if (known == nullptr) {
     return make_error(ErrorCode::kNotFound, "the reservation generation to recall does not exist");
   }
-  if (detail::AttemptRecord* previous = find_attempt_locked(context.attempt)) {
+  const Identity128 fingerprint = lifecycle_fingerprint(
+      "recall", id, generation,
+      std::to_string(effective_at.ns) + "|" + std::to_string(grace.ns) + (force ? "|force" : "|"));
+  if (const detail::AttemptRecord* previous = find_attempt_locked(context.attempt)) {
+    if (!(previous->fingerprint == fingerprint) &&
+        !(previous->fingerprint == state_fingerprint(id, generation, ReservationState::kRecallPending)) &&
+        !(previous->fingerprint == state_fingerprint(id, generation, ReservationState::kRevoked))) {
+      return attempt_conflict();
+    }
     ++stats.replayed_attempts;
     LifecycleResult replay;
     replay.replayed = true;
-    replay.record = *record;
-    (void)previous;
+    replay.record = *known;
     return replay;
+  }
+  if (record == nullptr) {
+    return make_error(ErrorCode::kIllegalTransition, "a reservation in state RETIRED cannot be recalled");
   }
   Status reconciled = reconcile_locked(now);
   if (!reconciled) return reconciled.error();
@@ -575,8 +659,15 @@ Result<LifecycleResult> ReservationCoordinator::Impl::recall_locked(const codec:
     result.replayed = true;
     return result;
   }
-  if (!(now < effect)) {
+  ReservationRecord recalled = *record;
+  recalled.recall_effective_at = effect;
+  recalled.recall_grace = effective_grace;
+  const Interval remaining = recalled.consuming_interval();
+  // An effect that is already reached still leaves the grace for traffic to
+  // drain; only a forced recall, or one without a grace, ends the commitment now.
+  if (!(now < effect) && (force || remaining.empty() || !(now < remaining.end))) {
     detail::AttemptRecord attempt;
+    attempt.fingerprint = fingerprint;
     Status transitioned = transition_locked(*record, ReservationState::kRevoked, now,
                                             context.reason.empty() ? "recalled with immediate effect"
                                                                    : context.reason,
@@ -589,19 +680,22 @@ Result<LifecycleResult> ReservationCoordinator::Impl::recall_locked(const codec:
     result.transitions = 1;
     return result;
   }
+  // The capacity behind a pending recall may already be committed to others, so
+  // a further recall can bring the release forward but never put it off.
+  if (record->state == ReservationState::kRecallPending &&
+      record->consuming_interval().end < remaining.end) {
+    return make_error(ErrorCode::kIllegalTransition,
+                      "a pending recall cannot be postponed: the capacity behind it is already released");
+  }
   const std::string reason =
       context.reason.empty() ? "recall recorded; effect pending" : context.reason;
   detail::AttemptRecord attempt;
-  Status transitioned = transition_locked(*record, ReservationState::kRecallPending, now, reason, context,
-                                          effect, &attempt);
-  if (!transitioned) return transitioned.error();
+  attempt.fingerprint = fingerprint;
   // The grace is part of the durable recall transition: capacity is released at
   // the effect instant plus the grace, never earlier.
-  record->recall_grace = effective_grace;
-  records[detail::ReservationKey{record->id, record->generation}] = *record;
-  Status updated = update_index_locked(*record);
-  if (!updated) return updated.error();
-  sync_queues_locked(*record);
+  Status transitioned = transition_locked(*record, ReservationState::kRecallPending, now, reason, context,
+                                          effect, &attempt, effective_grace);
+  if (!transitioned) return transitioned.error();
   remember_attempt_locked(attempt);
   ++stats.recalls;
   result.record = *record;
@@ -616,19 +710,27 @@ Result<LifecycleResult> ReservationCoordinator::Impl::revoke_locked(const codec:
   Status valid = validate_context_locked(context, /*require_attempt=*/true);
   if (!valid) return valid.error();
   ReservationRecord* record = find_record_locked(id, generation);
-  if (record == nullptr) {
+  const ReservationRecord* known = record != nullptr ? record : archived_record_locked(id, generation);
+  if (known == nullptr) {
     return make_error(ErrorCode::kNotFound, "the reservation generation to revoke does not exist");
   }
-  Status reconciled = reconcile_locked(now);
-  if (!reconciled) return reconciled.error();
   LifecycleResult result;
-  if (detail::AttemptRecord* previous = find_attempt_locked(context.attempt)) {
-    (void)previous;
-    result.record = *record;
+  const Identity128 fingerprint = lifecycle_fingerprint("revoke", id, generation);
+  if (const detail::AttemptRecord* previous = find_attempt_locked(context.attempt)) {
+    if (!(previous->fingerprint == fingerprint) &&
+        !(previous->fingerprint == state_fingerprint(id, generation, ReservationState::kRevoked))) {
+      return attempt_conflict();
+    }
+    result.record = *known;
     result.replayed = true;
     ++stats.replayed_attempts;
     return result;
   }
+  if (record == nullptr) {
+    return make_error(ErrorCode::kIllegalTransition, "a reservation in state RETIRED cannot be revoked");
+  }
+  Status reconciled = reconcile_locked(now);
+  if (!reconciled) return reconciled.error();
   if (record->state == ReservationState::kRevoked) {
     result.record = *record;
     result.replayed = true;
@@ -640,6 +742,7 @@ Result<LifecycleResult> ReservationCoordinator::Impl::revoke_locked(const codec:
                           " cannot be revoked");
   }
   detail::AttemptRecord attempt;
+  attempt.fingerprint = fingerprint;
   const std::string reason = context.reason.empty() ? "revoked by authority" : context.reason;
   Status transitioned =
       transition_locked(*record, ReservationState::kRevoked, now, reason, context, Timestamp{}, &attempt);
@@ -657,19 +760,36 @@ Result<LifecycleResult> ReservationCoordinator::Impl::revalidate_locked(
   const Timestamp now = now_locked();
   Status valid = validate_context_locked(context, /*require_attempt=*/true);
   if (!valid) return valid.error();
+  LifecycleResult result;
+  if (const detail::AttemptRecord* previous = find_attempt_locked(context.attempt)) {
+    if (mark_stale || !(previous->fingerprint == lifecycle_fingerprint("revalidate", id, generation))) {
+      return attempt_conflict();
+    }
+    // The named generation is superseded by now: the answer is its successor.
+    const ReservationRecord* successor = find_record_locked(previous->reservation, previous->generation);
+    if (successor == nullptr) successor = archived_record_locked(previous->reservation, previous->generation);
+    if (successor != nullptr) result.record = *successor;
+    result.replayed = true;
+    ++stats.replayed_attempts;
+    return result;
+  }
   ReservationRecord* record = find_record_locked(id, generation);
   if (record == nullptr) {
     return make_error(ErrorCode::kNotFound, "the reservation generation to revalidate does not exist");
   }
   Status reconciled = reconcile_locked(now);
   if (!reconciled) return reconciled.error();
-  LifecycleResult result;
   if (is_terminal(record->state)) {
     return make_error(ErrorCode::kIllegalTransition,
                       std::string("a reservation in state ") + to_string(record->state) +
                           " has no live authority to revalidate");
   }
   if (record->applicability == Applicability::kCurrent) {
+    result.record = *record;
+    result.replayed = true;
+    return result;
+  }
+  if (mark_stale && record->applicability == Applicability::kStale) {
     result.record = *record;
     result.replayed = true;
     return result;
@@ -708,12 +828,7 @@ Result<LifecycleResult> ReservationCoordinator::Impl::reconcile_lifecycle_locked
   if (!reconciled) return reconciled.error();
   Status refreshed = refresh_applicability_locked(now, /*auto_revalidate=*/true);
   if (!refreshed) return refreshed.error();
-  Status history = release_terminal_history_locked(now);
-  if (!history) return history.error();
-  if (store->should_compact()) {
-    Status compacted = compact_locked();
-    if (!compacted) return compacted.error();
-  }
+  housekeep_locked(now);
   LifecycleResult result;
   result.transitions = static_cast<std::size_t>((stats.expiries - expiries_before) +
                                                 (stats.revocations - revocations_before));

@@ -3,6 +3,8 @@
 #include "brf/index.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <set>
 #include <vector>
 
 namespace brf {
@@ -201,7 +203,7 @@ Status CapacityIndex::insert(const IndexEntry& entry) {
     state.holds.add(entry.interval, entry.amount);
   }
   state.combined.add(entry.interval, entry.amount);
-  state.by_start.emplace(entry.interval.start, entry);
+  state.by_start.emplace(StartKey{entry.interval.start, entry.kind, entry.id}, entry);
   ++state.entry_count;
   ++entry_count_;
   entries_.emplace(identity, EntryKey{entry.interval.start});
@@ -219,25 +221,18 @@ Status CapacityIndex::erase(HolderKind kind, const ReservationId& id, std::uint6
   if (state == nullptr) {
     return make_error(ErrorCode::kInternal, "index bookkeeping is inconsistent");
   }
-  auto range = state->by_start.equal_range(entry_it->second.start);
-  bool removed = false;
-  for (auto it = range.first; it != range.second; ++it) {
-    if (it->second.id == id && it->second.holder_generation == holder_generation && it->second.kind == kind) {
-      if (kind == HolderKind::kReservation) {
-        state->committed.remove(it->second.interval, it->second.amount);
-      } else {
-        state->holds.remove(it->second.interval, it->second.amount);
-      }
-      state->combined.remove(it->second.interval, it->second.amount);
-      state->by_start.erase(it);
-      --state->entry_count;
-      removed = true;
-      break;
-    }
-  }
-  if (!removed) {
+  auto it = state->by_start.find(StartKey{entry_it->second.start, kind, id});
+  if (it == state->by_start.end() || it->second.holder_generation != holder_generation) {
     return make_error(ErrorCode::kInternal, "index entry vanished from the interval map");
   }
+  if (kind == HolderKind::kReservation) {
+    state->committed.remove(it->second.interval, it->second.amount);
+  } else {
+    state->holds.remove(it->second.interval, it->second.amount);
+  }
+  state->combined.remove(it->second.interval, it->second.amount);
+  state->by_start.erase(it);
+  --state->entry_count;
   entries_.erase(entry_it);
   if (entry_count_ > 0) --entry_count_;
   if (state->entry_count == 0) {
@@ -262,9 +257,8 @@ Status CapacityIndex::erase_all(HolderKind kind, const ReservationId& id,
     ResourceState* state = state_for(it->first.resource);
     if (state != nullptr) {
       touched.push_back(it->first.resource);
-      auto range = state->by_start.equal_range(it->second.start);
-      for (auto entry = range.first; entry != range.second; ++entry) {
-        if (entry->second.kind != kind || !(entry->second.id == id)) continue;
+      auto entry = state->by_start.find(StartKey{it->second.start, kind, id});
+      if (entry != state->by_start.end()) {
         if (entry->second.holder_generation != holder_generation) ++mismatched;
         if (kind == HolderKind::kReservation) {
           state->committed.remove(entry->second.interval, entry->second.amount);
@@ -275,7 +269,6 @@ Status CapacityIndex::erase_all(HolderKind kind, const ReservationId& id,
         state->by_start.erase(entry);
         if (state->entry_count > 0) --state->entry_count;
         ++removed;
-        break;
       }
     }
     it = entries_.erase(it);
@@ -348,13 +341,8 @@ std::vector<IndexEntry> CapacityIndex::find_all(HolderKind kind, const Reservati
     if (pair.first.kind != kind || !(pair.first.id == id)) continue;
     const ResourceState* state = state_for(pair.first.resource);
     if (state == nullptr) continue;
-    auto range = state->by_start.equal_range(pair.second.start);
-    for (auto it = range.first; it != range.second; ++it) {
-      if (it->second.kind == kind && it->second.id == id) {
-        found.push_back(it->second);
-        break;
-      }
-    }
+    auto it = state->by_start.find(StartKey{pair.second.start, kind, id});
+    if (it != state->by_start.end()) found.push_back(it->second);
   }
   std::sort(found.begin(), found.end(), [](const IndexEntry& a, const IndexEntry& b) {
     return a.resource < b.resource;
@@ -393,17 +381,13 @@ std::vector<IndexEntry> CapacityIndex::overlapping(const ResourceName& resource,
 
   std::size_t scanned = 0;
   std::size_t matched = 0;
-  bool hit_scan_limit = false;
   for (const auto& pair : state->by_start) {
-    if (!(pair.first < window.end)) break;
-    if (scanned >= scan_limit) {
-      hit_scan_limit = true;
-      break;
-    }
+    if (!(pair.first.start < window.end)) break;
     ++scanned;
     if (pair.second.interval.end <= window.start) continue;
+    // Counting goes on past the scan limit: the reported total is the true one.
     ++matched;
-    if (out.size() < output_limit) {
+    if (scanned <= scan_limit && out.size() < output_limit) {
       out.push_back(pair.second);
     }
   }
@@ -414,7 +398,7 @@ std::vector<IndexEntry> CapacityIndex::overlapping(const ResourceName& resource,
     return a.resource < b.resource;
   });
   if (total_out != nullptr) *total_out = matched;
-  if (truncated_out != nullptr) *truncated_out = hit_scan_limit || matched > out.size();
+  if (truncated_out != nullptr) *truncated_out = matched > out.size();
   return out;
 }
 
@@ -425,27 +409,30 @@ std::vector<ChangePoint> CapacityIndex::timeline(const ResourceName& resource, c
   const ResourceState* state = state_for(resource);
   if (state == nullptr || window.empty()) return points;
 
-  std::vector<Timestamp> boundaries;
-  boundaries.push_back(window.start);
+  // Only the earliest max_points + 1 boundaries are kept, so a bounded answer is
+  // always the exact beginning of the step function, never one with a step
+  // missing in the middle. The extra boundary proves that something was cut.
+  std::set<Timestamp> boundaries;
+  boundaries.insert(window.start);
+  const auto keep = [&](Timestamp instant) {
+    if (instant <= window.start || instant >= window.end) return;
+    boundaries.insert(instant);
+    if (boundaries.size() > max_points + 1) boundaries.erase(std::prev(boundaries.end()));
+  };
   for (const auto& pair : state->by_start) {
-    if (!(pair.first < window.end)) break;
+    if (!(pair.first.start < window.end)) break;
+    // Every later boundary lies at or after this start.
+    if (boundaries.size() > max_points && !(pair.first.start < *boundaries.rbegin())) break;
     const Interval& interval = pair.second.interval;
     if (interval.end <= window.start) continue;
-    boundaries.push_back(interval.start < window.start ? window.start : interval.start);
-    boundaries.push_back(interval.end > window.end ? window.end : interval.end);
-    if (boundaries.size() > (max_points + 2) * 2) {
-      if (truncated_out != nullptr) *truncated_out = true;
-      break;
-    }
+    keep(interval.start);
+    keep(interval.end);
   }
-  std::sort(boundaries.begin(), boundaries.end());
-  boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
-  if (boundaries.size() > max_points + 1) {
-    boundaries.resize(max_points + 1);
+  if (boundaries.size() > max_points) {
+    boundaries.erase(std::prev(boundaries.end()));
     if (truncated_out != nullptr) *truncated_out = true;
   }
   for (const Timestamp instant : boundaries) {
-    if (instant < window.start || instant >= window.end) continue;
     ChangePoint point;
     point.at = instant;
     point.committed = state->committed.at(instant);

@@ -105,6 +105,22 @@ Status CapacityLedger::withdraw(const ResourceName& resource, Timestamp now) {
   return {};
 }
 
+std::vector<ResourceName> CapacityLedger::withdrawn_by(const CapacitySnapshot& snapshot,
+                                                       const std::vector<ResourceName>& withdrawals) const {
+  std::vector<ResourceName> names = withdrawals;
+  if (!snapshot.complete) return names;
+  std::vector<ResourceName> stated = withdrawals;
+  for (const ResourceCapacity& capacity : snapshot.resources) {
+    stated.push_back(capacity.resource);
+  }
+  std::sort(stated.begin(), stated.end());
+  for (const auto& pair : entries_) {
+    if (pair.second.withdrawn) continue;
+    if (!std::binary_search(stated.begin(), stated.end(), pair.first)) names.push_back(pair.first);
+  }
+  return names;
+}
+
 void CapacityLedger::inject(Entry entry) { entries_[entry.capacity.resource] = std::move(entry); }
 
 const CapacityLedger::Entry* CapacityLedger::find(const ResourceName& resource) const noexcept {

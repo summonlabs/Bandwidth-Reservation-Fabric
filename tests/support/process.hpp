@@ -73,7 +73,6 @@ class ChildProcess {
   void* output_ = nullptr;
 #else
   int output_ = -1;
-  int pid_ = -1;
   bool reaped_ = false;
 #endif
   std::uint64_t pid_ = 0;

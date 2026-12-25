@@ -13,8 +13,6 @@
 namespace brf {
 namespace {
 
-constexpr std::size_t kMaxQueryResults = 4096;
-
 [[nodiscard]] AdmissionReport to_report(const detail::Assessment& assessment) {
   AdmissionReport report;
   report.outcome = assessment.outcome;
@@ -158,7 +156,10 @@ std::vector<std::string> ReservationCoordinator::Impl::audit_locked() const {
       const std::int64_t ceiling = entry->capacity.committable_ceiling().bps;
       if (indexed > ceiling) {
         auto emergency = overcommit.find(resource);
-        if (emergency == overcommit.end() || emergency->second.resolved) {
+        // An acknowledged state covers exactly the commitments it was resolved with.
+        if (emergency == overcommit.end() ||
+            (emergency->second.resolved &&
+             emergency->second.mutation.committed_peak < index.peak_committed(resource, horizon))) {
           violations.push_back("resource " + resource.str() + ": committed " +
                                to_decimal(static_cast<std::uint64_t>(indexed)) +
                                " bps exceeds the committable ceiling " +
@@ -193,15 +194,16 @@ std::vector<std::string> ReservationCoordinator::Impl::audit_locked() const {
     ReservationGeneration cursor_generation = record.predecessor_generation;
     std::size_t hops = 0;
     while (!cursor.is_nil()) {
-      if (++hops > 4096) {
-        violations.push_back("lineage from " + record.id.to_hex() + " exceeds the walk bound (cycle?)");
+      // A walk that visits more records than there are has met one of them twice.
+      if (++hops > records.size()) {
+        violations.push_back("lineage cycle detected behind " + record.id.to_hex());
         break;
       }
       auto it = records.find(detail::ReservationKey{cursor, cursor_generation});
       if (it == records.end()) break;
       cursor = it->second.predecessor;
       cursor_generation = it->second.predecessor_generation;
-      if (cursor == record.id) {
+      if (cursor == record.id && cursor_generation == record.generation) {
         violations.push_back("lineage cycle detected at " + record.id.to_hex());
         break;
       }
@@ -222,7 +224,7 @@ std::vector<std::string> ReservationCoordinator::Impl::audit_locked() const {
       violations.push_back("expiry queue references an unknown record");
       continue;
     }
-    if (!it->second.consumes()) {
+    if (!consumes_capacity(it->second.state)) {
       violations.push_back("expiry queue references a non-consuming record");
       continue;
     }
@@ -260,7 +262,8 @@ Result<ReservationRecord> ReservationCoordinator::get_reservation(const Reservat
   }
   if (record == nullptr) {
     auto archived = impl_->retired.find(id);
-    if (archived != impl_->retired.end()) {
+    if (archived != impl_->retired.end() &&
+        (generation.value() == 0 || archived->second.generation == generation)) {
       return archived->second;
     }
     return make_error(ErrorCode::kNotFound, "reservation is not known to this coordinator");
@@ -279,7 +282,6 @@ Result<std::vector<ReservationRecord>> ReservationCoordinator::query_claimant(co
     if (!(record.terms.claimant == claimant)) continue;
     if (!include_terminal && is_terminal(record.state)) continue;
     out.push_back(record);
-    if (out.size() >= kMaxQueryResults) break;
   }
   std::sort(out.begin(), out.end(), [](const ReservationRecord& a, const ReservationRecord& b) {
     if (!(a.id == b.id)) return a.id < b.id;
@@ -297,14 +299,10 @@ Result<std::vector<ReservationRecord>> ReservationCoordinator::query_resource(co
   std::vector<ReservationRecord> out;
   for (const auto& pair : impl_->records) {
     const ReservationRecord& record = pair.second;
-    if (!include_terminal) {
-      auto current = impl_->current_generation.find(record.id);
-      if (current == impl_->current_generation.end() || current->second != record.generation) continue;
-    }
+    if (!include_terminal && is_terminal(record.state)) continue;
     if (!binding_contains(record, resource)) continue;
     if (!window.empty() && !record.terms.interval.overlaps(window)) continue;
     out.push_back(record);
-    if (out.size() >= kMaxQueryResults) break;
   }
   std::sort(out.begin(), out.end(), [](const ReservationRecord& a, const ReservationRecord& b) {
     if (!(a.id == b.id)) return a.id < b.id;
@@ -354,6 +352,9 @@ Result<CapacityTimeline> ReservationCoordinator::query_timeline(const ResourceNa
   if (max_points == 0 || max_points > 4096) {
     return make_error(ErrorCode::kInvalidArgument, "timeline point bound must be within [1, 4096]");
   }
+  if (impl_->ledger.find(resource) == nullptr) {
+    return make_error(ErrorCode::kNotFound, "resource '" + resource.str() + "' is not known to the ledger");
+  }
   CapacityTimeline timeline;
   timeline.resource = resource;
   timeline.window = window;
@@ -392,7 +393,10 @@ Result<LineageView> ReservationCoordinator::query_lineage(const ReservationId& i
     edge.successor = id;
     edge.successor_generation = effective;
     ReservationRecord* predecessor = impl_->find_record_locked(cursor, cursor_generation);
-    if (predecessor == nullptr) break;
+    if (predecessor == nullptr) {
+      view.truncated = true;  // Retired from the live history: older ancestry exists but is not shown.
+      break;
+    }
     edge.successor = predecessor->id;
     edge.successor_generation = ReservationGeneration(predecessor->generation.value() + 1);
     edge.recorded_at = predecessor->state_changed_at;
@@ -403,7 +407,7 @@ Result<LineageView> ReservationCoordinator::query_lineage(const ReservationId& i
     ++hops;
   }
   std::reverse(view.ancestry.begin(), view.ancestry.end());
-  if (hops >= 4096) view.truncated = true;
+  if (hops >= 4096 && !cursor.is_nil()) view.truncated = true;
   // Descendants: follow recorded supersession edges forward.
   std::size_t descendants = 0;
   ReservationId forward = id;
@@ -464,8 +468,21 @@ Result<AdmissionReport> ReservationCoordinator::explain_conflicts(const Reservat
       if (!suspended) return suspended.error();
     }
   }
+  Result<std::vector<Interval>> intervals =
+      expand_series(terms.interval, terms.recurrence, policy.max_series_members);
+  if (!intervals) return intervals.error();
   detail::Assessment assessment = impl_->assess_locked(terms, binding.value(), policy, now,
                                                        policy.max_conflict_set, policy.max_explanation_bytes);
+  // A series is admitted as a whole: the first member that does not close is the
+  // answer, exactly as it is for the commit.
+  for (std::size_t i = 1;
+       i < intervals.value().size() && assessment.outcome == AdmissionOutcome::kCommittable; ++i) {
+    ReservationTerms member = terms;
+    member.interval = intervals.value()[i];
+    detail::Assessment next = impl_->assess_locked(member, binding.value(), policy, now,
+                                                   policy.max_conflict_set, policy.max_explanation_bytes);
+    if (next.outcome != AdmissionOutcome::kCommittable) assessment = std::move(next);
+  }
   if (!note.empty()) assessment.explanation += " | " + note;
   return to_report(assessment);
 }

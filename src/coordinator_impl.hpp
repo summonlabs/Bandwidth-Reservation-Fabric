@@ -183,6 +183,11 @@ struct ReservationCoordinator::Impl {
                                                       ReservationGeneration generation);
   [[nodiscard]] const ReservationRecord* find_record_const_locked(const ReservationId& id,
                                                                   ReservationGeneration generation) const;
+  /// The archived record of exactly this generation, or null.
+  [[nodiscard]] const ReservationRecord* archived_record_locked(const ReservationId& id,
+                                                                ReservationGeneration generation) const;
+  /// Moves one terminal record out of the live history into the archive.
+  void archive_record_locked(const detail::ReservationKey& key, Timestamp at);
   [[nodiscard]] detail::AttemptRecord* find_attempt_locked(const AttemptId& attempt);
   void remember_attempt_locked(const detail::AttemptRecord& record);
   void sync_queues_locked(const ReservationRecord& record);
@@ -199,6 +204,15 @@ struct ReservationCoordinator::Impl {
                                                                      GuaranteeClass requester,
                                                                      const PolicyRecord& policy,
                                                                      const ReservationId& self) const;
+
+  /// Fencing and claimant generation of the terms. A dry run checks the
+  /// registered generation without registering anything.
+  [[nodiscard]] Status admit_claimant_locked(const ReservationTerms& terms, bool dry_run, Timestamp now);
+  /// Records the emergency state of every bound resource that now holds more
+  /// than its committable ceiling under an overcommitting policy.
+  [[nodiscard]] Status record_overcommit_locked(const detail::ResolvedBinding& binding,
+                                                const PolicyRecord& policy, Timestamp now);
+
 
   /// Removes entries from the live index for the duration of an evaluation and
   /// restores them unless the caller commits to their replacement. Rollback is
@@ -221,11 +235,25 @@ struct ReservationCoordinator::Impl {
     void keep() { kept = true; }
   };
 
+  /// Suspends weaker reservations until every window closes. On success the
+  /// victims and one evaluation per window are filled in; without a plan inside
+  /// the policy bound both stay empty and nothing may be displaced.
+  [[nodiscard]] bool plan_preemption_locked(const ReservationTerms& terms,
+                                            const detail::ResolvedBinding& binding, const PolicyRecord& policy,
+                                            const std::vector<Interval>& windows, const ReservationId& self,
+                                            Timestamp now, Suspension& suspension,
+                                            std::vector<IndexEntry>& victims,
+                                            std::vector<detail::Assessment>& evaluations);
+
   // ---- lifecycle -----------------------------------------------------------
   [[nodiscard]] Status transition_locked(ReservationRecord& record, ReservationState target, Timestamp at,
                                          const std::string& reason,
                                          const codec::RequestContext& context,
-                                         Timestamp recall_effective_at, detail::AttemptRecord* attempt_out);
+                                         Timestamp recall_effective_at, detail::AttemptRecord* attempt_out,
+                                         Duration recall_grace = Duration{0});
+  /// Reservations whose authority a policy statement invalidates. Must be asked
+  /// before the statement replaces the registered one.
+  [[nodiscard]] std::vector<detail::ReservationKey> policy_affected_locked(const PolicyRecord& record) const;
   [[nodiscard]] Status reconcile_locked(Timestamp now);
   [[nodiscard]] Status release_terminal_history_locked(Timestamp now);
   [[nodiscard]] Status detect_overcommit_locked(const ResourceName& resource, Timestamp now);
@@ -279,6 +307,10 @@ struct ReservationCoordinator::Impl {
   void apply_snapshot_locked(const codec::SnapshotState& state);
   [[nodiscard]] Status apply_replay_locked(const codec::DurableRecord& record);
   [[nodiscard]] Status compact_locked();
+  /// Archives old history and compacts the store when it is due. It runs behind a
+  /// change that is already durable, so a failure is not the failure of that
+  /// change: the work stays due and the next operation repeats it.
+  void housekeep_locked(Timestamp now);
 
   // ---- audit ---------------------------------------------------------------
   [[nodiscard]] std::vector<std::string> audit_locked() const;

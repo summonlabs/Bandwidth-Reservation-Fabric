@@ -130,8 +130,11 @@ class Store {
   friend class StoreAccess;
 };
 
-/// Reads a snapshot file without opening a store (inspection tooling).
-[[nodiscard]] Result<std::string> read_snapshot_file(const std::string& path, RecoveryReport* report_out);
+/// Reads a snapshot file without opening a store (inspection tooling). A file
+/// that exists but cannot be read is kIo; only a missing file is kNotFound.
+[[nodiscard]] Result<std::string> read_snapshot_file(
+    const std::string& path, RecoveryReport* report_out,
+    std::size_t max_payload = Store::Options{}.max_snapshot_payload);
 
 /// Validates a journal file end to end, reporting the first structural defect.
 [[nodiscard]] Result<std::vector<JournalRecord>> read_journal_file(const std::string& path,

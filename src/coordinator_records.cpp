@@ -195,7 +195,8 @@ void ReservationCoordinator::Impl::sync_queues_locked(const ReservationRecord& r
   remove_from(activation_queue);
   remove_from(expiry_queue);
   remove_from(recall_queue);
-  if (!record.consumes()) return;
+  // Time ends a reservation whether or not its binding is still applicable.
+  if (!consumes_capacity(record.state)) return;
   if (record.state == ReservationState::kCommitted) {
     activation_queue.emplace(record.terms.interval.start, key);
   }

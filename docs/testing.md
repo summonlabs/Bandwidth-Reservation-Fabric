@@ -46,6 +46,7 @@ kill, and wait for an exit code.
 | `tests/property_tests.cpp` | `brf_property_tests` | 4 | Seeded randomized sequences: invariants hold after every step, identical seeds give identical state, admission agrees with an independent model, retries never double-commit |
 | `tests/adversarial_tests.cpp` | `brf_adversarial_tests` | 11 | Hostile and degenerate input, regeneration conflicts, stale epoch and fenced replay, capacity collapse, policy churn, binding bounds, corrupt store |
 | `tests/concurrency_tests.cpp` | `brf_concurrency_tests` | 6 | Real OS threads against one coordinator: exactly-once award of the last capacity, racing lifecycle operations, reader/writer consistency, generation change racing commits, shutdown barrier |
+| `tests/contract_*_tests.cpp` | `brf_contract_*_tests` | one per promise | Four suites with one case for each documented promise that was once broken; the full name of a test as argument runs that test alone. |
 | `tests/multiprocess_tests.cpp` | `brf_multiprocess_tests` | 5 | Real OS processes over real loopback TCP: hard kill and restart, epoch advance, wire-level reconciliation, session fencing, durable survival under load, malformed frames |
 
 ## 3. What each suite proves

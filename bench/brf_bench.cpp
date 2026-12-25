@@ -219,6 +219,8 @@ class BenchDirectory {
       continue;
     }
     brf::ReservationTerms terms = current.value().terms;
+    context.claimant = terms.claimant;  // only the owning claimant may amend
+    context.claimant_generation = terms.claimant_generation;
     terms.amount = brf::Bandwidth{terms.amount.bps + 1000000};
     brf::Result<brf::AmendmentResult> outcome = coordinator.amend_reservation(
         context, current.value().id, current.value().generation, terms, false);

@@ -65,10 +65,11 @@ Result<Bandwidth> parse_bandwidth(std::string_view text) noexcept {
   if (value > static_cast<std::uint64_t>(kMaxBandwidthBps)) {
     return make_error(ErrorCode::kInvalidBandwidth, "bandwidth exceeds the maximum representable value");
   }
-  const std::uint64_t scaled = value * static_cast<std::uint64_t>(factor);
-  if (scaled > static_cast<std::uint64_t>(kMaxBandwidthBps)) {
+  // Checked before scaling: the 64-bit product itself can wrap.
+  if (value > static_cast<std::uint64_t>(kMaxBandwidthBps / factor)) {
     return make_error(ErrorCode::kOverflow, "bandwidth scaling overflows the representable range");
   }
+  const std::uint64_t scaled = value * static_cast<std::uint64_t>(factor);
   return make_bandwidth(static_cast<std::int64_t>(scaled));
 }
 

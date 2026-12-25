@@ -4,7 +4,9 @@
 #ifndef BRF_CODEC_HPP
 #define BRF_CODEC_HPP
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -200,6 +202,9 @@ struct StateMutation {
   Timestamp recall_effective_at;
   bool has_attempt = false;
   AttemptMutation attempt;
+  /// Grace of a pending recall. Written only when it is not zero, behind the
+  /// other fields of a kReservationState record; a record without it has none.
+  Duration recall_grace{0};
 };
 void encode(Writer& w, const StateMutation& v);
 [[nodiscard]] Status decode(Reader& r, StateMutation& v);
@@ -348,6 +353,11 @@ struct SnapshotState {
   std::vector<ClaimantMutation> claimants;
   std::vector<OvercommitMutation> overcommits;
   std::vector<ReservationRecord> retired;
+  /// Last applied authority snapshots. Absent (zero) in snapshots of 1.0.0.
+  CapacitySnapshotId capacity_snapshot;
+  CapacitySnapshotGeneration capacity_generation;
+  CapacitySnapshotId path_snapshot;
+  CapacitySnapshotGeneration path_generation;
 };
 void encode(Writer& w, const SnapshotState& v);
 [[nodiscard]] Status decode(Reader& r, SnapshotState& v);
@@ -412,17 +422,38 @@ void encode_list(Writer& w, const std::vector<T>& items) {
   }
 }
 
-/// Decodes a sequence bounded by kMaxCollectionItems. The bound is enforced
-/// before allocation, so a hostile length prefix cannot exhaust memory.
-template <class T>
-[[nodiscard]] Status decode_list(Reader& r, std::vector<T>& items) {
+/// Reads the length of a sequence. No element is shorter than one byte, so a
+/// count above the bytes that follow is refused before anything is allocated.
+[[nodiscard]] inline Result<std::uint32_t> decode_count(Reader& r, std::size_t max_items) {
   Result<std::uint32_t> count = r.u32();
   if (!count) return count.error();
-  if (count.value() > kMaxCollectionItems) {
+  if (count.value() > max_items) {
     return make_error(ErrorCode::kResourceExhausted, "encoded collection exceeds the item bound");
   }
+  if (count.value() > r.remaining()) {
+    return make_error(ErrorCode::kCorrupt, "encoded collection is longer than the bytes that hold it");
+  }
+  return count;
+}
+
+/// Elements reserved ahead of decoding; a longer sequence grows as it is read.
+inline constexpr std::size_t kMaxReservedItems = 1024;
+
+/// Item bound of the durable state itself. The coordinator's configured limits
+/// go far beyond kMaxCollectionItems and a snapshot must stay readable at every
+/// size it was written with, so only the bytes present bound it.
+inline constexpr std::size_t kMaxDurableItems = UINT32_MAX;
+
+/// Decodes a sequence bounded by kMaxCollectionItems unless told otherwise. The
+/// bound is enforced before allocation, so a hostile length prefix cannot
+/// exhaust memory.
+template <class T>
+[[nodiscard]] Status decode_list(Reader& r, std::vector<T>& items,
+                                 std::size_t max_items = kMaxCollectionItems) {
+  Result<std::uint32_t> count = decode_count(r, max_items);
+  if (!count) return count.error();
   items.clear();
-  items.reserve(count.value());
+  items.reserve(std::min<std::size_t>(count.value(), kMaxReservedItems));
   for (std::uint32_t i = 0; i < count.value(); ++i) {
     T item{};
     Status decoded = decode(r, item);
@@ -433,14 +464,12 @@ template <class T>
 }
 
 template <>
-[[nodiscard]] inline Status decode_list<std::string>(Reader& r, std::vector<std::string>& items) {
-  Result<std::uint32_t> count = r.u32();
+[[nodiscard]] inline Status decode_list<std::string>(Reader& r, std::vector<std::string>& items,
+                                                     std::size_t max_items) {
+  Result<std::uint32_t> count = decode_count(r, max_items);
   if (!count) return count.error();
-  if (count.value() > kMaxCollectionItems) {
-    return make_error(ErrorCode::kResourceExhausted, "encoded collection exceeds the item bound");
-  }
   items.clear();
-  items.reserve(count.value());
+  items.reserve(std::min<std::size_t>(count.value(), kMaxReservedItems));
   for (std::uint32_t i = 0; i < count.value(); ++i) {
     Result<std::string_view> raw = r.text(kMaxTextBytes);
     if (!raw) return raw.error();

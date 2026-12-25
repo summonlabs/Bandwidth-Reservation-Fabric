@@ -4,6 +4,7 @@
 #ifndef BRF_ERROR_HPP
 #define BRF_ERROR_HPP
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>

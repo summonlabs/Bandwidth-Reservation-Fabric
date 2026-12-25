@@ -38,12 +38,15 @@ int run_all(int argc, char** argv) {
   // Unbuffered output: if a test crashes, the progress log survives.
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::string filter;
+  std::string only;  // the full name of one test: suite.name
   bool list_only = false;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
       filter = argv[++i];
     } else if (std::strcmp(argv[i], "--list") == 0) {
       list_only = true;
+    } else if (argv[i][0] != '-') {
+      only = argv[i];
     }
   }
   std::vector<TestCase>& tests = registry();
@@ -58,6 +61,7 @@ int run_all(int argc, char** argv) {
   for (const TestCase& test : tests) {
     const std::string full = test.suite + "." + test.name;
     if (!filter.empty() && full.find(filter) == std::string::npos) continue;
+    if (!only.empty() && full != only) continue;
     const std::size_t before = failures().size();
     std::printf("[ RUN  ] %s\n", full.c_str());
     test.fn();
@@ -71,6 +75,10 @@ int run_all(int argc, char** argv) {
   }
   std::printf("\n%zu test(s) executed, %zu failed, %zu failed check(s)\n", executed, failed,
               failures().size());
+  if (!only.empty() && executed == 0) {
+    std::printf("no such test: %s\n", only.c_str());
+    return 2;
+  }
   return failed == 0 ? 0 : 1;
 }
 

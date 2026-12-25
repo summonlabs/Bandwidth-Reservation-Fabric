@@ -17,10 +17,6 @@ namespace {
 
 constexpr std::string_view kStoreIdFileName = "fabric.brfstore";
 
-[[nodiscard]] Error admission_error(AdmissionOutcome outcome, const std::string& explanation) {
-  return make_error(outcome_to_error_code(outcome), explanation);
-}
-
 [[nodiscard]] Result<Identity128> read_store_identity(const std::string& directory) {
   const std::string path = directory + "/" + std::string(kStoreIdFileName);
   std::ifstream stream(path);
@@ -224,6 +220,13 @@ Status ReservationCoordinator::Impl::ensure_claimant_locked(const ClaimantId& cl
   if (claimant.is_nil()) {
     return make_error(ErrorCode::kInvalidIdentity, "claimant identity must not be nil");
   }
+  // The terms name the claimant too: a request that leaves the claimant out of
+  // its context must not act for a fenced one.
+  auto fenced = fenced_claimants.find(claimant);
+  if (fenced != fenced_claimants.end()) {
+    return make_error(ErrorCode::kFencedClaimant,
+                      "claimant is fenced: " + sanitize_reason(fenced->second.reason));
+  }
   auto it = claimants.find(claimant);
   if (it == claimants.end()) {
     codec::DurableRecord record;
@@ -265,6 +268,9 @@ const PolicyRecord& ReservationCoordinator::Impl::policy_for_locked(const Policy
     *note = "policy '" + name.str() + "' is not registered; the strict built-in policy applies";
   }
   fallback_policy = PolicyRegistry::strict_default(name);
+  // Generation zero: never the generation of a registered policy, so the first
+  // registration under this name is seen as the material change it is.
+  fallback_policy.generation = PolicyGeneration(0);
   return fallback_policy;
 }
 
@@ -290,7 +296,10 @@ Status ReservationCoordinator::Impl::release_hold_locked(const HoldId& id, const
   }
   released_holds.push_back(id);
   while (released_holds.size() > 4096) {
+    const HoldId oldest = released_holds.front();
     released_holds.pop_front();
+    auto ended = holds.find(oldest);
+    if (ended != holds.end() && ended->second.released) holds.erase(ended);
   }
   return {};
 }
@@ -371,8 +380,17 @@ Status ReservationCoordinator::Impl::apply_replay_locked(const codec::DurableRec
       return {};
     }
     case RecordKind::kPolicyRecord: {
+      // The marks follow from this record, so that a crash between the record and
+      // the marks cannot leave a reservation current under a replaced policy.
+      const std::vector<detail::ReservationKey> affected = policy_affected_locked(record.policy);
       Result<bool> applied = policies.apply(record.policy);
       if (!applied) return applied.error();
+      for (const detail::ReservationKey& key : affected) {
+        ReservationRecord& target = records[key];
+        target.applicability = Applicability::kRevalidationRequired;
+        target.applicability_reason = ApplicabilityReason::kPolicyMaterialChange;
+        target.state_changed_at = record.policy.ingested_at;
+      }
       return {};
     }
     case RecordKind::kReservationCommit:
@@ -383,9 +401,11 @@ Status ReservationCoordinator::Impl::apply_replay_locked(const codec::DurableRec
         ReservationRecord* predecessor =
             find_record_locked(mutation.record.predecessor, mutation.record.predecessor_generation);
         if (predecessor != nullptr) {
-          Provenance provenance = predecessor->last_provenance;
-          set_state_locked(*predecessor, ReservationState::kSuperseded, mutation.record.committed_at,
-                           "superseded by a later generation", provenance);
+          // A revalidated successor keeps the instant of the first commitment, so
+          // the instant of the supersession is the one the edge recorded.
+          set_state_locked(*predecessor, ReservationState::kSuperseded,
+                           mutation.has_edge ? mutation.edge.recorded_at : mutation.record.committed_at,
+                           "superseded by a later generation", mutation.record.last_provenance);
           // A superseded generation stops consuming capacity, so its time-queue
           // entries must go with it.
           sync_queues_locked(*predecessor);
@@ -439,6 +459,11 @@ Status ReservationCoordinator::Impl::apply_replay_locked(const codec::DurableRec
       }
       if (record.state.recall_effective_at.ns > 0) {
         target->recall_effective_at = record.state.recall_effective_at;
+        target->recall_grace = record.state.recall_grace;
+      }
+      if (record.state.to_state == ReservationState::kActive) target->activated_at = record.state.at;
+      if (record.state.provenance.sequence.value() != 0) {
+        target->sequence = record.state.provenance.sequence;
       }
       set_state_locked(*target, record.state.to_state, record.state.at, record.state.reason,
                        record.state.provenance);
@@ -513,17 +538,31 @@ Status ReservationCoordinator::Impl::apply_replay_locked(const codec::DurableRec
     }
     case RecordKind::kRetire: {
       for (std::size_t i = 0; i < record.retire.ids.size(); ++i) {
-        const detail::ReservationKey key{record.retire.ids[i], record.retire.generations[i]};
-        auto it = records.find(key);
-        if (it == records.end()) continue;
-        retired[key.id] = it->second;
-        if (history_count > 0) --history_count;
-        records.erase(it);
+        archive_record_locked({record.retire.ids[i], record.retire.generations[i]}, record.retire.at);
       }
       return {};
     }
   }
   return make_error(ErrorCode::kUnsupported, "unsupported durable record kind during replay");
+}
+
+const ReservationRecord* ReservationCoordinator::Impl::archived_record_locked(
+    const ReservationId& id, ReservationGeneration generation) const {
+  auto archived = retired.find(id);
+  if (archived == retired.end() || archived->second.generation != generation) return nullptr;
+  return &archived->second;
+}
+
+void ReservationCoordinator::Impl::archive_record_locked(const detail::ReservationKey& key, Timestamp at) {
+  auto it = records.find(key);
+  if (it == records.end()) return;
+  ReservationRecord archived = it->second;
+  archived.state = ReservationState::kRetired;
+  archived.state_changed_at = at;
+  archived.state_reason = "retired from live history into the archival record set";
+  retired[key.id] = archived;
+  records.erase(it);
+  if (history_count > 0) --history_count;
 }
 
 // ---------------------------------------------------------------------------
@@ -570,16 +609,19 @@ codec::SnapshotState ReservationCoordinator::Impl::snapshot_state_locked() const
     state.series.push_back(pair.second);
   }
   state.edges = edges;
-  for (const auto& pair : attempts) {
+  // Oldest first: the bound evicts the oldest attempt, also after a restart.
+  for (const AttemptId& id : attempt_order) {
+    auto it = attempts.find(id);
+    if (it == attempts.end()) continue;
     codec::AttemptMutation mutation;
-    mutation.attempt = pair.second.attempt;
-    mutation.fingerprint = pair.second.fingerprint;
-    mutation.outcome = pair.second.outcome;
-    mutation.reservation = pair.second.reservation;
-    mutation.generation = pair.second.generation;
-    mutation.result_sequence = pair.second.sequence;
-    mutation.claimant = pair.second.claimant;
-    mutation.at = pair.second.at;
+    mutation.attempt = it->second.attempt;
+    mutation.fingerprint = it->second.fingerprint;
+    mutation.outcome = it->second.outcome;
+    mutation.reservation = it->second.reservation;
+    mutation.generation = it->second.generation;
+    mutation.result_sequence = it->second.sequence;
+    mutation.claimant = it->second.claimant;
+    mutation.at = it->second.at;
     state.attempts.push_back(std::move(mutation));
   }
   for (const auto& pair : fenced_boots) {
@@ -591,6 +633,16 @@ codec::SnapshotState ReservationCoordinator::Impl::snapshot_state_locked() const
     mutation.at = pair.second.at;
     mutation.reason = pair.second.reason;
     mutation.claimant_wide = pair.second.claimant_wide;
+    state.fences.push_back(std::move(mutation));
+  }
+  for (const auto& pair : fenced_claimants) {
+    codec::FenceMutation mutation;
+    mutation.claimant = pair.second.claimant;
+    mutation.claimant_generation = pair.second.claimant_generation;
+    mutation.session = pair.second.session;  // A boot fence is listed on its own above.
+    mutation.at = pair.second.at;
+    mutation.reason = pair.second.reason;
+    mutation.claimant_wide = true;
     state.fences.push_back(std::move(mutation));
   }
   for (const auto& pair : claimants) {
@@ -605,6 +657,10 @@ codec::SnapshotState ReservationCoordinator::Impl::snapshot_state_locked() const
   for (const auto& pair : retired) {
     state.retired.push_back(pair.second);
   }
+  state.capacity_snapshot = last_capacity_snapshot;
+  state.capacity_generation = last_capacity_generation;
+  state.path_snapshot = last_path_snapshot;
+  state.path_generation = last_path_generation;
   return state;
 }
 
@@ -641,6 +697,14 @@ void ReservationCoordinator::Impl::apply_snapshot_locked(const codec::SnapshotSt
     paths.inject(std::move(entry));
     last_path_snapshot = item.snapshot;
   }
+  if (!state.capacity_snapshot.is_nil()) {
+    last_capacity_snapshot = state.capacity_snapshot;
+    last_capacity_generation = state.capacity_generation;
+  }
+  if (!state.path_snapshot.is_nil()) {
+    last_path_snapshot = state.path_snapshot;
+    last_path_generation = state.path_generation;
+  }
   for (const codec::SnapshotPolicyEntry& item : state.policies) {
     PolicyRegistry::Entry entry;
     entry.record = item.record;
@@ -650,6 +714,7 @@ void ReservationCoordinator::Impl::apply_snapshot_locked(const codec::SnapshotSt
   }
   incarnation.epoch = state.epoch;
   for (const ReservationRecord& record : state.reservations) {
+    if (record.state == ReservationState::kRetired) continue;  // Listed in the archive as well.
     register_record_locked(record);
     sync_queues_locked(record);
   }
@@ -703,8 +768,13 @@ void ReservationCoordinator::Impl::apply_snapshot_locked(const codec::SnapshotSt
     overcommit[mutation.resource] = entry;
   }
   for (const ReservationRecord& record : state.retired) {
+    // The archive stays out of the live history; only the generation it used up
+    // is remembered, so that the identity cannot be bound a second time.
     retired[record.id] = record;
-    register_record_locked(record);
+    auto current = current_generation.find(record.id);
+    if (current == current_generation.end() || record.generation > current->second) {
+      current_generation[record.id] = record.generation;
+    }
   }
 }
 
@@ -719,6 +789,14 @@ Status ReservationCoordinator::Impl::compact_locked() {
   if (!rotated) return rotated;
   stats.snapshot_sequence = store->snapshot_sequence();
   return {};
+}
+
+void ReservationCoordinator::Impl::housekeep_locked(Timestamp now) {
+  Status history = release_terminal_history_locked(now);
+  (void)history;
+  if (!store->should_compact()) return;
+  Status compacted = compact_locked();
+  (void)compacted;
 }
 
 // ---------------------------------------------------------------------------
@@ -758,33 +836,33 @@ Status ReservationCoordinator::Impl::ingest_capacity_locked(const CapacitySnapsh
     return make_error(ErrorCode::kConflict, "capacity snapshot names the same resource twice");
   }
 
-  std::vector<ResourceCapacity> applied;
-  std::vector<ResourceName> advanced;
+  // Everything is applied to a copy first: a refused snapshot, or one that cannot
+  // be made durable, must leave the ledger as it was.
+  CapacityLedger next = ledger;
+  std::uint64_t advances = 0;
+  std::vector<ResourceName> changed_resources;
   std::vector<ResourceName> withdrawn;
   for (const ResourceCapacity& capacity : snapshot.resources) {
     const CapacityLedger::Entry* previous = ledger.find(capacity.resource);
     const ResourceGeneration before = previous == nullptr ? ResourceGeneration(0) : previous->capacity.generation;
-    Result<bool> changed = ledger.apply(capacity, snapshot.id, now);
+    Result<bool> changed = next.apply(capacity, snapshot.id, now);
     if (!changed) {
       return changed.error();
     }
     if (changed.value()) {
-      applied.push_back(capacity);
-      advanced.push_back(capacity.resource);
-      if (before.value() != 0 && capacity.generation > before) {
-        ++stats.generation_advances;
-      }
+      changed_resources.push_back(capacity.resource);
+      if (before.value() != 0 && capacity.generation > before) ++advances;
     }
   }
-  for (const ResourceName& name : withdrawals) {
-    Status removed = ledger.withdraw(name, now);
+  for (const ResourceName& name : next.withdrawn_by(snapshot, withdrawals)) {
+    Status removed = next.withdraw(name, now);
     if (!removed) {
       if (removed.code() == ErrorCode::kNotFound) continue;
       return removed;
     }
     withdrawn.push_back(name);
   }
-  if (applied.empty() && withdrawn.empty()) {
+  if (changed_resources.empty() && withdrawn.empty()) {
     last_capacity_snapshot = snapshot.id;
     last_capacity_generation = snapshot.generation;
     return {};  // Idempotent: nothing authoritative changed, nothing to record.
@@ -797,9 +875,16 @@ Status ReservationCoordinator::Impl::ingest_capacity_locked(const CapacitySnapsh
   record.capacity.withdrawals = withdrawn;
   Result<DurableSequence> appended = append_locked(record);
   if (!appended) return appended.error();
+  ledger = std::move(next);
   last_capacity_snapshot = snapshot.id;
   last_capacity_generation = snapshot.generation;
+  stats.generation_advances += advances;
   ++stats.capacity_ingestions;
+  changed_resources.insert(changed_resources.end(), withdrawn.begin(), withdrawn.end());
+  std::sort(changed_resources.begin(), changed_resources.end());
+  const auto has_changed = [&changed_resources](const ResourceName& name) {
+    return std::binary_search(changed_resources.begin(), changed_resources.end(), name);
+  };
 
   // Any reservation bound to a generation that just moved is no longer evidence
   // of authority. It is marked, never silently re-pointed.
@@ -811,12 +896,8 @@ Status ReservationCoordinator::Impl::ingest_capacity_locked(const CapacitySnapsh
     std::vector<HoldId> victims;
     for (const auto& pair : holds) {
       if (pair.second.released) continue;
-      for (const ResourceName& resource : pair.second.resources) {
-        if (std::find(advanced.begin(), advanced.end(), resource) != advanced.end() ||
-            std::find(withdrawn.begin(), withdrawn.end(), resource) != withdrawn.end()) {
-          victims.push_back(pair.first);
-          break;
-        }
+      if (std::any_of(pair.second.resources.begin(), pair.second.resources.end(), has_changed)) {
+        victims.push_back(pair.first);
       }
     }
     for (const HoldId& id : victims) {
@@ -824,16 +905,30 @@ Status ReservationCoordinator::Impl::ingest_capacity_locked(const CapacitySnapsh
       (void)released;
     }
   }
-  for (const ResourceCapacity& capacity : applied) {
-    Status detected = detect_overcommit_locked(capacity.resource, now);
-    if (!detected) return detected;
+  // A commitment over several resources stops or resumes consuming all of them
+  // when one of them changes, so its other resources are examined as well.
+  std::vector<ResourceName> examined = changed_resources;
+  for (const auto& pair : records) {
+    const ReservationRecord& bound = pair.second;
+    if (!consumes_capacity(bound.state)) continue;
+    const std::vector<ResourceRef>& refs = bound.authority.resources;
+    if (std::none_of(refs.begin(), refs.end(),
+                     [&has_changed](const ResourceRef& ref) { return has_changed(ref.resource); })) {
+      continue;
+    }
+    Status synced = sync_index_locked(bound);
+    if (!synced) return synced;
+    for (const ResourceRef& ref : refs) examined.push_back(ref.resource);
   }
-  for (const ResourceName& name : withdrawn) {
+  std::sort(examined.begin(), examined.end());
+  examined.erase(std::unique(examined.begin(), examined.end()), examined.end());
+  for (const ResourceName& name : examined) {
     Status detected = detect_overcommit_locked(name, now);
     if (!detected) return detected;
   }
+  // The statement is durable: archiving is repeated by the next operation.
   Status history = release_terminal_history_locked(now);
-  if (!history) return history;
+  (void)history;
   return {};
 }
 

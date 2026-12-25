@@ -120,7 +120,7 @@ std::string format_timestamp(Timestamp ts) {
 }
 
 Result<Timestamp> parse_timestamp(std::string_view text) noexcept {
-  // Strict canonical form: YYYY-MM-DDTHH:MM:SS[.fffffffff]Z
+  // Strict canonical form: YYYY-MM-DDTHH:MM:SS[.nnnnnnnnn]Z
   if (text.size() < 20) {
     return make_error(ErrorCode::kInvalidArgument, "timestamp is too short for the canonical form");
   }
@@ -151,11 +151,8 @@ Result<Timestamp> parse_timestamp(std::string_view text) noexcept {
       ++digits;
       ++cursor;
     }
-    if (digits == 0) {
-      return make_error(ErrorCode::kInvalidArgument, "timestamp fraction has no digits");
-    }
-    for (std::size_t i = digits; i < 9; ++i) {
-      nanos *= 10;
+    if (digits != 9) {
+      return make_error(ErrorCode::kInvalidArgument, "timestamp fraction must have exactly nine digits");
     }
   }
   if (cursor >= text.size() || text[cursor] != 'Z' || cursor + 1 != text.size()) {
@@ -174,6 +171,11 @@ Result<Timestamp> parse_timestamp(std::string_view text) noexcept {
   const std::int64_t seconds = days * 86400 + hour * 3600 + minute * 60 + second;
   if (seconds < 0) {
     return make_error(ErrorCode::kInvalidArgument, "timestamp precedes the Unix epoch");
+  }
+  // Checked before scaling: a four-digit year reaches far beyond the int64
+  // nanosecond domain, where the product would wrap into a valid instant.
+  if (seconds > kMaxTimestampNs / kNsPerSecond) {
+    return make_error(ErrorCode::kOverflow, "timestamp exceeds the supported domain");
   }
   const std::int64_t total = seconds * kNsPerSecond + nanos;
   if (total > kMaxTimestampNs) {

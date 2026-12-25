@@ -4,6 +4,8 @@
 // Wire protocol: framing plus canonical codecs for every request and response.
 #include "brf/protocol.hpp"
 
+#include <string_view>
+
 #include "brf/hash.hpp"
 
 namespace brf::protocol {
@@ -78,6 +80,9 @@ Result<Frame> decode_frame(std::string_view bytes) {
   if (bytes.size() < kFrameHeaderBytes) {
     return make_error(ErrorCode::kCorrupt, "frame is shorter than its header");
   }
+  if (bytes.size() > kMaxFrameBytes) {
+    return make_error(ErrorCode::kResourceExhausted, "frame exceeds the maximum size");
+  }
   Reader reader(bytes);
   Result<std::uint32_t> magic = reader.u32();
   if (!magic) return magic.error();
@@ -103,7 +108,7 @@ Result<Frame> decode_frame(std::string_view bytes) {
     return make_error(ErrorCode::kCorrupt, "frame checksum mismatch");
   }
   // Unknown message types are refused rather than silently ignored.
-  if (type.value() < 1 || type.value() > static_cast<std::uint16_t>(MessageType::kError)) {
+  if (std::string_view(to_string(static_cast<MessageType>(type.value()))) == "UNKNOWN") {
     return make_error(ErrorCode::kUnsupported, "frame declares an unknown message type");
   }
   Frame frame;

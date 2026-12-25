@@ -99,8 +99,8 @@ class CapacityIndex {
   [[nodiscard]] Bandwidth peak_combined(const ResourceName& resource, const Interval& window) const noexcept;
   [[nodiscard]] Bandwidth committed_at(const ResourceName& resource, Timestamp instant) const noexcept;
 
-  /// Enumerates entries overlapping the window. The scan is bounded by
-  /// scan_limit entries; the true number of overlaps is reported in total, and
+  /// Enumerates entries overlapping the window. Entries are collected from the
+  /// first scan_limit entries; the true number of overlaps is reported in total, and
   /// truncated flags any bounding so callers never mistake a bounded answer for
   /// a complete one. The authoritative closure decision never uses this method:
   /// it uses peak(), which is exact.
@@ -119,11 +119,26 @@ class CapacityIndex {
   void clear() noexcept;
 
  private:
+  /// Canonical enumeration order: start, then holder kind and identity. It
+  /// never depends on when an entry was inserted, so a bounded enumeration keeps
+  /// the same entries after a rolled-back evaluation or a restart.
+  struct StartKey {
+    Timestamp start;
+    HolderKind kind = HolderKind::kReservation;
+    ReservationId id;
+
+    friend bool operator<(const StartKey& a, const StartKey& b) {
+      if (a.start != b.start) return a.start < b.start;
+      if (a.kind != b.kind) return a.kind < b.kind;
+      return a.id < b.id;
+    }
+  };
+
   struct ResourceState {
     IntervalCapacityIndex committed;
     IntervalCapacityIndex holds;
     IntervalCapacityIndex combined;
-    std::multimap<Timestamp, IndexEntry> by_start;
+    std::map<StartKey, IndexEntry> by_start;
     std::size_t entry_count = 0;
   };
 

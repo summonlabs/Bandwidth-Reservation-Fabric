@@ -47,12 +47,12 @@ record consumes only while its binding is current (section 3).
 | From | To | Trigger |
 | --- | --- | --- |
 | (new) | COMMITTED or ACTIVE | `create_reservation`: ACTIVE when `start <= now < end`, otherwise COMMITTED |
-| (new) | COMMITTED or ACTIVE | `amend_reservation`, explicit revalidation, policy-permitted auto-revalidation (generation *n+1*) |
+| (new) | COMMITTED or ACTIVE | `amend_reservation`, explicit revalidation, policy-permitted auto-revalidation (generation *n+1*); revalidating a pending recall keeps RECALL_PENDING |
 | COMMITTED | ACTIVE | `reconcile_locked` once `now >= start` and `now < end` |
 | COMMITTED, ACTIVE | RELEASED | `release_reservation` by the owning claimant |
-| COMMITTED, ACTIVE | RECALL_PENDING | `recall_reservation` with an effect instant in the future |
+| COMMITTED, ACTIVE | RECALL_PENDING | `recall_reservation` with an effect instant in the future, or with a grace that still has to run (unless `force`) |
 | COMMITTED, ACTIVE, RECALL_PENDING | REVOKED | `recall_reservation` whose effect is already reached; `revoke_reservation`; a preemption companion mutation |
-| RECALL_PENDING | REVOKED | `reconcile_locked` at `recall_effective_at`, or at the interval end if that comes first |
+| RECALL_PENDING | REVOKED | `reconcile_locked` at `recall_effective_at` plus the recall grace, or at the interval end if that comes first |
 | COMMITTED, ACTIVE, RECALL_PENDING | EXPIRED | `reconcile_locked` when the consuming interval has elapsed |
 | any non-terminal | SUPERSEDED | the predecessor of an amendment, a revalidation or an auto-revalidation; companion mutations supersede the other live members of an amended series |
 | terminal | (unchanged state, archived) | `release_terminal_history_locked` writes a `kRetire` record and moves the record into the retired map when terminal history exceeds `max_history_records` |

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +21,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -35,6 +37,9 @@ constexpr char kSnapshotSeal[4] = {'S', 'E', 'A', 'L'};
 constexpr std::string_view kStoreIdFile = "fabric.brfstore";
 constexpr std::string_view kSnapshotFileName = "fabric.brfsnap";
 constexpr std::string_view kJournalFileName = "fabric.brfjournal";
+/// Largest journal recovery reads. append() keeps to the same bound, so nothing
+/// is acknowledged that the next start could not load.
+constexpr std::uint64_t kMaxJournalBytes = 1024ULL * 1024ULL * 1024ULL;
 
 void put_u16(std::string& out, std::uint16_t v) {
   out.push_back(static_cast<char>(v & 0xFFU));
@@ -92,6 +97,68 @@ void put_u64(std::string& out, std::uint64_t v) {
   return {};
 }
 
+/// Makes a created or renamed directory entry durable. On Windows the entry is
+/// committed with the file itself (write-through move, flushed file).
+[[nodiscard]] Status sync_directory(const std::string& directory) {
+#ifdef _WIN32
+  (void)directory;
+  return {};
+#else
+  const int handle = ::open(directory.c_str(), O_RDONLY);
+  if (handle < 0) {
+    return make_error(ErrorCode::kIo, "failed to open the store directory for flushing");
+  }
+  const bool synced = ::fsync(handle) == 0 || errno == EINVAL;  // EINVAL: not supported here
+  ::close(handle);
+  if (!synced) {
+    return make_error(ErrorCode::kIo, "failed to flush the store directory to stable storage");
+  }
+  return {};
+#endif
+}
+
+/// Opens a file and reports why it could not be opened. On Windows another
+/// program (a scan, a backup) can hold the file for a moment, so a refusal is
+/// retried for a bounded time (about 2 s).
+[[nodiscard]] std::FILE* open_file(const std::string& path, const char* mode, int& reason) {
+  std::error_code ec;
+  if (std::filesystem::is_directory(path, ec)) {
+    reason = EISDIR;
+    return nullptr;
+  }
+#ifdef _WIN32
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    errno = 0;
+    std::FILE* held = std::fopen(path.c_str(), mode);
+    reason = errno;
+    if (held != nullptr || reason != EACCES) return held;
+    ::Sleep(20);
+  }
+#endif
+  errno = 0;
+  std::FILE* file = std::fopen(path.c_str(), mode);
+  reason = errno;
+  return file;
+}
+
+/// Opens the journal for append. It is unbuffered: a record that could not be
+/// written must not stay behind in the stream and reach the file later.
+[[nodiscard]] std::FILE* open_journal(const std::string& path) {
+  int reason = 0;
+  std::FILE* file = open_file(path, "ab", reason);
+  if (file != nullptr) std::setvbuf(file, nullptr, _IONBF, 0);
+  return file;
+}
+
+/// Cuts an open file to the given length.
+[[nodiscard]] bool cut_file(std::FILE* file, std::uint64_t size) {
+#ifdef _WIN32
+  return ::_chsize_s(::_fileno(file), static_cast<long long>(size)) == 0;
+#else
+  return ::ftruncate(::fileno(file), static_cast<off_t>(size)) == 0;
+#endif
+}
+
 [[nodiscard]] Status replace_file(const std::string& source, const std::string& destination) {
 #ifdef _WIN32
   // While a reader has the snapshot open (an inspection, an antivirus or
@@ -111,48 +178,52 @@ void put_u64(std::string& out, std::uint64_t v) {
                             code == ERROR_LOCK_VIOLATION) &&
                            !directory;
     if (!transient || attempt >= 100) {
-      return make_error(ErrorCode::kIo, "failed to atomically replace the snapshot file");
+      return make_error(ErrorCode::kIo, "failed to atomically replace " + destination);
     }
     ::Sleep(20);
   }
 #else
   if (::rename(source.c_str(), destination.c_str()) != 0) {
-    return make_error(ErrorCode::kIo, "failed to atomically replace the snapshot file");
+    return make_error(ErrorCode::kIo, "failed to atomically replace " + destination);
   }
-  return {};
+  // The journal is emptied after this returns, so the new name must be durable.
+  return sync_directory(std::filesystem::path(destination).parent_path().string());
 #endif
 }
 
-[[nodiscard]] Result<std::string> read_all(const std::string& path, std::size_t max_bytes) {
-  std::FILE* file = std::fopen(path.c_str(), "rb");
+/// Only a file that is not there is kNotFound. A file that is there and cannot
+/// be opened or read is an error: taking it for missing would start the store
+/// without the commitments it holds.
+[[nodiscard]] Result<std::string> read_all(const std::string& path, std::uint64_t max_bytes) {
+  int reason = 0;
+  std::FILE* file = open_file(path, "rb", reason);
   if (file == nullptr) {
-    return make_error(ErrorCode::kNotFound, "file does not exist: " + path);
+    if (reason == ENOENT) {
+      return make_error(ErrorCode::kNotFound, "file does not exist: " + path);
+    }
+    return make_error(ErrorCode::kIo, "file cannot be opened: " + path);
   }
-  std::fseek(file, 0, SEEK_END);
-  const long size = std::ftell(file);
-  std::fseek(file, 0, SEEK_SET);
-  if (size < 0) {
-    std::fclose(file);
-    return make_error(ErrorCode::kIo, "failed to size file: " + path);
+  std::string buffer;
+  std::array<char, 65536> chunk{};
+  std::size_t read = 0;
+  do {
+    read = std::fread(chunk.data(), 1, chunk.size(), file);
+    buffer.append(chunk.data(), read);
+  } while (read == chunk.size() && buffer.size() <= max_bytes);
+  const bool failed = std::ferror(file) != 0;
+  std::fclose(file);
+  if (failed) {
+    return make_error(ErrorCode::kIo, "failed to read file: " + path);
   }
-  if (static_cast<std::size_t>(size) > max_bytes) {
-    std::fclose(file);
+  if (buffer.size() > max_bytes) {
     return make_error(ErrorCode::kResourceExhausted, "file exceeds the supported size: " + path);
   }
-  std::string buffer(static_cast<std::size_t>(size), '\0');
-  if (!buffer.empty()) {
-    const std::size_t read = std::fread(buffer.data(), 1, buffer.size(), file);
-    if (read != buffer.size()) {
-      std::fclose(file);
-      return make_error(ErrorCode::kIo, "failed to read file: " + path);
-    }
-  }
-  std::fclose(file);
   return buffer;
 }
 
 [[nodiscard]] Status write_all(const std::string& path, std::string_view bytes) {
-  std::FILE* file = std::fopen(path.c_str(), "wb");
+  int reason = 0;
+  std::FILE* file = open_file(path, "wb", reason);
   if (file == nullptr) {
     return make_error(ErrorCode::kIo, "failed to create file: " + path);
   }
@@ -164,9 +235,47 @@ void put_u64(std::string& out, std::uint64_t v) {
     }
   }
   Status sync = sync_file(file);
-  std::fclose(file);
+  const bool closed = std::fclose(file) == 0;
   if (!sync) return sync;
+  if (!closed) {
+    return make_error(ErrorCode::kIo, "failed to close file: " + path);
+  }
   return {};
+}
+
+/// True when the file exists and is not empty.
+[[nodiscard]] Result<bool> holds_bytes(const std::string& path) {
+  std::error_code ec;
+  const bool present = std::filesystem::exists(path, ec);
+  if (ec) return make_error(ErrorCode::kIo, "file cannot be examined: " + path);
+  if (!present) return false;
+  const std::uintmax_t size = std::filesystem::file_size(path, ec);
+  if (ec) return make_error(ErrorCode::kIo, "file cannot be examined: " + path);
+  return size != 0;
+}
+
+/// Decides whether a record whose declared length runs past the end of the file
+/// was torn by a crash or has a damaged length. A torn record is the last thing
+/// in the file; behind a damaged length the record itself, or a later one, is
+/// still complete.
+[[nodiscard]] bool length_is_damaged(const std::string& file, std::size_t offset, std::size_t max_payload,
+                                     std::uint64_t last_sequence) {
+  const std::size_t body = offset + kJournalHeaderBytes;
+  if (crc32c(file.data() + body, file.size() - body) == get_u32(file.data() + offset + 18)) {
+    return true;
+  }
+  const std::string_view magic(kJournalMagic, sizeof(kJournalMagic));
+  for (std::size_t at = file.find(magic, offset + 1);
+       at != std::string::npos && file.size() - at >= kJournalHeaderBytes; at = file.find(magic, at + 1)) {
+    const std::size_t length = get_u32(file.data() + at + 4);
+    if (length < kJournalHeaderBytes || length > file.size() - at) continue;
+    const std::size_t payload_size = length - kJournalHeaderBytes;
+    if (payload_size > max_payload || get_u64(file.data() + at + 8) <= last_sequence) continue;
+    if (crc32c(file.data() + at + kJournalHeaderBytes, payload_size) == get_u32(file.data() + at + 18)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -226,15 +335,30 @@ Result<std::unique_ptr<Store>> Store::open(const Options& options, RecoveryRepor
   // Stable store identity. Created once; never silently regenerated, because
   // the identity is part of every boot record.
   const std::string store_id_path = options.directory + "/" + std::string(kStoreIdFile);
-  if (!std::filesystem::exists(store_id_path, ec)) {
+  const bool has_identity = std::filesystem::exists(store_id_path, ec);
+  if (ec) {
+    return make_error(ErrorCode::kIo, "store identity file cannot be examined: " + ec.message());
+  }
+  if (!has_identity) {
+    for (const std::string& path : {store->snapshot_path_, store->journal_path_}) {
+      Result<bool> used = holds_bytes(path);
+      if (!used) return used.error();
+      if (used.value()) {
+        return make_error(ErrorCode::kCorrupt,
+                          "the store holds durable state but its identity file is missing");
+      }
+    }
     std::string fresh = std::to_string(static_cast<unsigned long long>(
                             static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()))) +
                         "|" + std::to_string(static_cast<unsigned long long>(
                                       std::hash<std::string>{}(store_id_path)));
     // Derive a 128-bit identity from process-independent material.
     Identity128 id = fingerprint128(fresh);
-    Status written = write_all(store_id_path, id.to_hex() + "\n");
+    // Written aside and renamed: a crash never leaves a half-written identity.
+    Status written = write_all(store_id_path + ".tmp", id.to_hex() + "\n");
     if (!written) return written.error();
+    Status placed = replace_file(store_id_path + ".tmp", store_id_path);
+    if (!placed) return placed.error();
     store->report_.detail = "store identity created";
   } else {
     Result<std::string> existing = read_all(store_id_path, 128);
@@ -252,7 +376,9 @@ Result<std::unique_ptr<Store>> Store::open(const Options& options, RecoveryRepor
 
   // Snapshot first: it defines the floor sequence for journal replay.
   RecoveryReport snapshot_report;
-  Result<std::string> snapshot = read_snapshot_file(store->snapshot_path_, &snapshot_report);
+  Result<std::string> snapshot =
+      read_snapshot_file(store->snapshot_path_, &snapshot_report,
+                         (std::max)(options.max_snapshot_payload, Options{}.max_snapshot_payload));
   if (snapshot) {
     store->snapshot_payload_ = snapshot.value();
     store->snapshot_sequence_ = DurableSequence(snapshot_report.snapshot_sequence);
@@ -276,7 +402,6 @@ Result<std::unique_ptr<Store>> Store::open(const Options& options, RecoveryRepor
   // A torn tail is repaired by truncating to the last complete record. A
   // mid-file defect is refusal, never silent repair.
   if (journal_report.torn_tail_truncated) {
-    const std::uint64_t last_good = store->records_.empty() ? 0 : store->records_.back().file_offset;
     std::uint64_t truncate_at = 0;
     if (store->records_.empty()) {
       truncate_at = 0;
@@ -289,7 +414,6 @@ Result<std::unique_ptr<Store>> Store::open(const Options& options, RecoveryRepor
     if (size_ec) {
       return make_error(ErrorCode::kIo, "failed to truncate a torn journal tail: " + size_ec.message());
     }
-    (void)last_good;
     store->report_.torn_tail_truncated = true;
     store->report_.truncated_bytes = journal_report.truncated_bytes;
   }
@@ -308,8 +432,15 @@ Result<std::unique_ptr<Store>> Store::open(const Options& options, RecoveryRepor
   }
   store->records_ = effective.empty() && floor > 0 ? std::vector<JournalRecord>{} : effective;
 
+  // Every record gets the next number, so a number that is missing behind the
+  // snapshot is a lost record: refusal, never a start without it.
   std::uint64_t last_seq = floor;
   for (const JournalRecord& record : store->records_) {
+    if (record.sequence.value() != last_seq + 1) {
+      return make_error(ErrorCode::kCorrupt, "durable records are missing between sequence " +
+                                                 std::to_string(last_seq) + " and sequence " +
+                                                 std::to_string(record.sequence.value()));
+    }
     last_seq = record.sequence.value();
   }
   store->last_sequence_ = DurableSequence(last_seq);
@@ -317,18 +448,17 @@ Result<std::unique_ptr<Store>> Store::open(const Options& options, RecoveryRepor
   store->report_.last_sequence = last_seq;
   store->report_.detail = journal_report.detail;
 
-  std::uint64_t journal_bytes = 0;
-  std::error_code size_ec;
-  if (std::filesystem::exists(store->journal_path_, size_ec)) {
-    journal_bytes = std::filesystem::file_size(store->journal_path_, size_ec);
-    if (size_ec) journal_bytes = 0;
-  }
-  store->journal_bytes_ = journal_bytes;
-
-  store->impl_->journal = std::fopen(store->journal_path_.c_str(), "ab");
+  store->impl_->journal = open_journal(store->journal_path_);
   if (store->impl_->journal == nullptr) {
     return make_error(ErrorCode::kIo, "failed to open the journal for append");
   }
+  std::error_code size_ec;
+  store->journal_bytes_ = std::filesystem::file_size(store->journal_path_, size_ec);
+  if (size_ec) {
+    return make_error(ErrorCode::kIo, "failed to size the journal: " + size_ec.message());
+  }
+  Status entry_synced = sync_directory(options.directory);
+  if (!entry_synced) return entry_synced.error();
   if (report_out != nullptr) {
     *report_out = store->report_;
   }
@@ -342,38 +472,50 @@ Result<DurableSequence> Store::append(RecordKind kind, std::string_view payload)
   if (payload.size() > options_.max_record_payload) {
     return make_error(ErrorCode::kResourceExhausted, "durable record exceeds the payload bound");
   }
-  const std::uint64_t next = last_sequence_.value() + 1;
-  std::string header;
-  header.reserve(kJournalHeaderBytes);
-  header.append(kJournalMagic, 4);
-  put_u32(header, static_cast<std::uint32_t>(kJournalHeaderBytes + payload.size()));
-  put_u64(header, next);
-  put_u16(header, static_cast<std::uint16_t>(kind));
-  put_u32(header, crc32c(payload.data(), payload.size()));
+  if (journal_bytes_ + kJournalHeaderBytes + payload.size() > kMaxJournalBytes) {
+    return make_error(ErrorCode::kResourceExhausted, "the journal has reached the size recovery can read");
+  }
+  Result<DurableSequence> next = last_sequence_.next();
+  if (!next) return next.error();
+  std::string bytes;
+  bytes.reserve(kJournalHeaderBytes + payload.size());
+  bytes.append(kJournalMagic, 4);
+  put_u32(bytes, static_cast<std::uint32_t>(kJournalHeaderBytes + payload.size()));
+  put_u64(bytes, next.value().value());
+  put_u16(bytes, static_cast<std::uint16_t>(kind));
+  put_u32(bytes, crc32c(payload.data(), payload.size()));
+  bytes.append(payload.data(), payload.size());
 
-  if (std::fwrite(header.data(), 1, header.size(), impl_->journal) != header.size()) {
-    return make_error(ErrorCode::kIo, "failed to append a durable record header");
-  }
-  if (!payload.empty() &&
-      std::fwrite(payload.data(), 1, payload.size(), impl_->journal) != payload.size()) {
-    return make_error(ErrorCode::kIo, "failed to append a durable record payload");
-  }
-  if (options_.sync_on_append) {
-    Status synced = sync_file(impl_->journal);
-    if (!synced) return synced.error();
+  Status stored;
+  if (std::fwrite(bytes.data(), 1, bytes.size(), impl_->journal) != bytes.size()) {
+    stored = make_error(ErrorCode::kIo, "failed to append a durable record");
+  } else if (options_.sync_on_append) {
+    stored = sync_file(impl_->journal);
   } else if (std::fflush(impl_->journal) != 0) {
-    return make_error(ErrorCode::kIo, "failed to flush the journal stream");
+    stored = make_error(ErrorCode::kIo, "failed to flush the journal stream");
   }
-  journal_bytes_ += header.size() + payload.size();
-  last_sequence_ = DurableSequence(next);
+  if (!stored) {
+    // The caller is told that nothing was recorded, so nothing of the record may
+    // stay: the next record would follow a partial one, or repeat its sequence,
+    // and the store would never open again. When the cut fails too, no further
+    // record is accepted.
+    std::clearerr(impl_->journal);
+    if (!cut_file(impl_->journal, journal_bytes_) || !sync_file(impl_->journal)) {
+      std::fclose(impl_->journal);
+      impl_->journal = nullptr;
+    }
+    return stored.error();
+  }
 
   JournalRecord record;
   record.kind = kind;
-  record.sequence = DurableSequence(next);
+  record.sequence = next.value();
   record.payload.assign(payload.data(), payload.size());
-  record.file_offset = journal_bytes_ - (header.size() + payload.size());
+  record.file_offset = journal_bytes_;
   records_.push_back(std::move(record));
-  return DurableSequence(next);
+  journal_bytes_ += bytes.size();
+  last_sequence_ = next.value();
+  return last_sequence_;
 }
 
 Result<DurableSequence> Store::write_snapshot(std::string_view payload) {
@@ -411,21 +553,20 @@ Result<DurableSequence> Store::write_snapshot(std::string_view payload) {
 }
 
 Status Store::rotate_journal() {
-  if (impl_->journal != nullptr) {
-    Status synced = sync_file(impl_->journal);
-    if (!synced) return synced;
-    std::fclose(impl_->journal);
-    impl_->journal = nullptr;
-  }
-  std::error_code ec;
-  std::filesystem::remove(journal_path_, ec);
-  impl_->journal = std::fopen(journal_path_.c_str(), "ab");
   if (impl_->journal == nullptr) {
-    return make_error(ErrorCode::kIo, "failed to recreate the journal after rotation");
+    impl_->journal = open_journal(journal_path_);
+    if (impl_->journal == nullptr) {
+      return make_error(ErrorCode::kIo, "failed to reopen the journal for rotation");
+    }
+  }
+  // Emptied in place: the file cannot be removed while a reader (an inspection,
+  // a scan) has it open, and there is no moment without a journal to append to.
+  if (!cut_file(impl_->journal, 0)) {
+    return make_error(ErrorCode::kIo, "failed to empty the journal after the snapshot");
   }
   journal_bytes_ = 0;
   records_.clear();
-  return {};
+  return sync_file(impl_->journal);
 }
 
 Status Store::flush() {
@@ -436,13 +577,20 @@ Status Store::flush() {
 Status Store::close() {
   if (impl_ == nullptr || impl_->journal == nullptr) return {};
   Status synced = sync_file(impl_->journal);
-  std::fclose(impl_->journal);
+  const bool closed = std::fclose(impl_->journal) == 0;
   impl_->journal = nullptr;
+  if (synced && !closed) {
+    return make_error(ErrorCode::kIo, "failed to close the journal");
+  }
   return synced;
 }
 
-Result<std::string> read_snapshot_file(const std::string& path, RecoveryReport* report_out) {
-  Result<std::string> raw = read_all(path, 256u * 1024u * 1024u);
+Result<std::string> read_snapshot_file(const std::string& path, RecoveryReport* report_out,
+                                       std::size_t max_payload) {
+  // The bound is the payload's: header and footer come on top of it, so that
+  // every snapshot write_snapshot() accepted can be read.
+  Result<std::string> raw =
+      read_all(path, std::uint64_t{max_payload} + kSnapshotHeaderBytes + kSnapshotFooterBytes);
   if (!raw) return raw.error();
   const std::string& file = raw.value();
   if (file.size() < kSnapshotHeaderBytes + kSnapshotFooterBytes) {
@@ -491,7 +639,7 @@ Result<std::string> read_snapshot_file(const std::string& path, RecoveryReport* 
 
 Result<std::vector<JournalRecord>> read_journal_file(const std::string& path, std::size_t max_payload,
                                                      RecoveryReport* report_out) {
-  Result<std::string> raw = read_all(path, 1024u * 1024u * 1024u);
+  Result<std::string> raw = read_all(path, kMaxJournalBytes);
   if (!raw) return raw.error();
   const std::string& file = raw.value();
   std::vector<JournalRecord> records;
@@ -526,6 +674,10 @@ Result<std::vector<JournalRecord>> read_journal_file(const std::string& path, st
       return make_error(ErrorCode::kResourceExhausted, "journal record payload exceeds the bound");
     }
     if (remaining < length) {
+      if (length_is_damaged(file, offset, max_payload, last_sequence)) {
+        return make_error(ErrorCode::kCorrupt,
+                          "journal record length is damaged at offset " + std::to_string(offset));
+      }
       if (report_out != nullptr) {
         report_out->torn_tail_truncated = true;
         report_out->truncated_bytes = remaining;

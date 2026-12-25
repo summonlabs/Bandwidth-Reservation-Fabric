@@ -242,8 +242,9 @@ Interval ReservationRecord::consuming_interval() const noexcept {
     // The commitment keeps consuming capacity through its recall grace: the
     // grace exists precisely so that traffic can drain after a recall is
     // acknowledged rather than the capacity vanishing underneath it.
-    const std::int64_t released_at = recall_effective_at.ns + recall_grace.ns;
-    const std::int64_t effective_end = released_at > window.end.ns ? window.end.ns : released_at;
+    const std::int64_t rest = window.end.ns - recall_effective_at.ns;
+    const std::int64_t grace = std::clamp<std::int64_t>(recall_grace.ns, 0, rest);
+    const std::int64_t effective_end = recall_effective_at.ns + grace;
     window.end = Timestamp{effective_end < window.start.ns ? window.start.ns : effective_end};
   }
   return window;

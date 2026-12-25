@@ -4,6 +4,7 @@
 // Admission: capacity closure evaluation, deterministic preemption planning,
 // duplicate-safe commit, and lineage-preserving amendment.
 #include <algorithm>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,78 @@ namespace {
 
 [[nodiscard]] bool commits_as_active(Timestamp now, const Interval& window) {
   return !(now < window.start) && now < window.end;
+}
+
+/// Cuts an explanation to the policy bound and says so: a bounded text is never
+/// presented as a complete one.
+void bound_explanation(std::string& text, std::size_t limit) {
+  const std::string mark = " [truncated]";
+  if (text.size() <= limit) return;
+  text.resize(limit > mark.size() ? limit - mark.size() : 0);
+  text += mark;
+}
+
+/// Policy bounds that hold for the terms of a new commitment and of an
+/// amendment alike.
+[[nodiscard]] Status check_policy_terms(const ReservationTerms& terms, const PolicyRecord& policy) {
+  if (policy.minimum_reservation_amount.bps > 0 &&
+      terms.amount.bps < policy.minimum_reservation_amount.bps) {
+    return make_error(ErrorCode::kPolicyRejected, "requested amount is below the policy minimum");
+  }
+  if (policy.max_extra_headroom.bps > 0 && terms.headroom_requirement.bps > policy.max_extra_headroom.bps) {
+    return make_error(ErrorCode::kPolicyRejected, "requested headroom exceeds the policy allowance");
+  }
+  return {};
+}
+
+[[nodiscard]] Status check_policy_horizon(Timestamp start, const PolicyRecord& policy, Timestamp now) {
+  if (policy.max_future_horizon.ns > 0 && start.ns - now.ns > policy.max_future_horizon.ns) {
+    return make_error(ErrorCode::kPolicyRejected,
+                      "requested start is beyond the policy future horizon");
+  }
+  return {};
+}
+
+[[nodiscard]] Error past_start_error(const PolicyRecord& policy) {
+  return make_error(ErrorCode::kPolicyRejected,
+                    "policy '" + policy.name.str() + "' forbids a reservation that starts in the past");
+}
+
+/// A record that was retired from the live history into the archive.
+[[nodiscard]] const ReservationRecord* find_archived(const std::map<ReservationId, ReservationRecord>& retired,
+                                                     const ReservationId& id,
+                                                     ReservationGeneration generation) {
+  auto it = retired.find(id);
+  return it != retired.end() && it->second.generation == generation ? &it->second : nullptr;
+}
+
+/// Notes the preemption victims of an accepted evaluation in its report.
+void note_victims(detail::Assessment& accepted, const std::vector<IndexEntry>& victims) {
+  accepted.victims.clear();
+  accepted.victim_generations.clear();
+  for (const IndexEntry& victim : victims) {
+    accepted.victims.push_back(victim.id);
+    accepted.victim_generations.push_back(ReservationGeneration(victim.holder_generation));
+  }
+  accepted.preemption_planned = !victims.empty();
+  if (!victims.empty()) {
+    accepted.explanation += " | preemption victims=" + to_decimal(victims.size());
+  }
+}
+
+/// The recall of one victim, carried by the durable record of the winner.
+[[nodiscard]] codec::StateMutation preemption_companion(const ReservationRecord& victim,
+                                                        const ReservationId& winner, Timestamp now,
+                                                        const Provenance& provenance) {
+  codec::StateMutation companion;
+  companion.id = victim.id;
+  companion.generation = victim.generation;
+  companion.from_state = victim.state;
+  companion.to_state = ReservationState::kRevoked;
+  companion.at = now;
+  companion.reason = "preempted by reservation " + winner.to_hex();
+  companion.provenance = provenance;
+  return companion;
 }
 
 /// Projects an evaluation onto the caller-visible report type. The report is
@@ -142,7 +215,12 @@ detail::Assessment ReservationCoordinator::Impl::assess_locked(const Reservation
   bool policy_rejected = false;
   bool emergency = false;
   bool stale_path = false;
-  std::string first_problem;
+  // One first problem per refusal kind: the explanation must name the resource
+  // that caused the reported outcome, not one with another problem.
+  std::string path_problem;
+  std::string stale_problem;
+  std::string policy_problem;
+  std::string emergency_problem;
   ApplicabilityReason reason = ApplicabilityReason::kCurrent;
   std::vector<ResourceName> short_resources;
 
@@ -150,13 +228,13 @@ detail::Assessment ReservationCoordinator::Impl::assess_locked(const Reservation
     const PathAuthorityTable::Entry* path = paths.find(terms.path);
     if (path == nullptr) {
       stale_path = true;
-      first_problem = "path '" + terms.path.str() + "' has no current authority";
+      path_problem = "path '" + terms.path.str() + "' has no current authority";
     } else if (path->retired) {
       stale_path = true;
-      first_problem = "path '" + terms.path.str() + "' is retired";
+      path_problem = "path '" + terms.path.str() + "' is retired";
     } else if (path->path.generation != binding.path_generation) {
       stale_path = true;
-      first_problem = "path '" + terms.path.str() + "' moved authority generation";
+      path_problem = "path '" + terms.path.str() + "' moved authority generation";
     }
   }
 
@@ -170,8 +248,8 @@ detail::Assessment ReservationCoordinator::Impl::assess_locked(const Reservation
     if (entry == nullptr || entry->withdrawn) {
       stale = true;
       reason = ApplicabilityReason::kResourceWithdrawn;
-      if (first_problem.empty()) {
-        first_problem = "resource '" + ref.resource.str() + "' is withdrawn or unknown";
+      if (stale_problem.empty()) {
+        stale_problem = "resource '" + ref.resource.str() + "' is withdrawn or unknown";
       }
       assessment.deltas.push_back(delta);
       continue;
@@ -179,8 +257,8 @@ detail::Assessment ReservationCoordinator::Impl::assess_locked(const Reservation
     if (entry->capacity.generation != ref.generation) {
       stale = true;
       reason = ApplicabilityReason::kResourceGenerationChanged;
-      if (first_problem.empty()) {
-        first_problem = "resource '" + ref.resource.str() + "' moved from generation " +
+      if (stale_problem.empty()) {
+        stale_problem = "resource '" + ref.resource.str() + "' moved from generation " +
                         to_string(ref.generation) + " to " + to_string(entry->capacity.generation);
       }
       assessment.deltas.push_back(delta);
@@ -197,7 +275,9 @@ detail::Assessment ReservationCoordinator::Impl::assess_locked(const Reservation
     delta.committed_peak_before = index.peak_committed(ref.resource, terms.interval);
     delta.holds_peak = index.peak_holds(ref.resource, terms.interval);
     const std::int64_t combined = index.peak_combined(ref.resource, terms.interval).bps;
-    const std::int64_t after = saturating_add(Bandwidth{combined}, terms.amount).bps;
+    // The exact sum: capping it at the largest accepted bandwidth would make any
+    // amount fit a resource whose ceiling is that largest value.
+    const std::int64_t after = combined + terms.amount.bps;
     delta.committed_peak_after = Bandwidth{after};
     const std::int64_t remaining = delta.committable_ceiling.bps - after;
     delta.remaining_after = Bandwidth{remaining > 0 ? remaining : 0};
@@ -207,8 +287,8 @@ detail::Assessment ReservationCoordinator::Impl::assess_locked(const Reservation
       delta.overcommit_emergency = true;
       if (!policy.allow_overcommit) {
         emergency = true;
-        if (first_problem.empty()) {
-          first_problem = "resource '" + ref.resource.str() +
+        if (emergency_problem.empty()) {
+          emergency_problem = "resource '" + ref.resource.str() +
                           "' is in an emergency overcommit state pending policy resolution";
         }
       }
@@ -218,10 +298,9 @@ detail::Assessment ReservationCoordinator::Impl::assess_locked(const Reservation
     if (CapacityLedger::maintenance_covers(entry->capacity, terms.interval, &maintenance)) {
       delta.maintenance_covers = true;
       policy_rejected = true;
-      reason = ApplicabilityReason::kMaintenanceWindowAdded;
-      if (first_problem.empty()) {
-        first_problem = "resource '" + ref.resource.str() + "' is under maintenance during " +
-                        detail::window_text(maintenance);
+      if (policy_problem.empty()) {
+        policy_problem = "resource '" + ref.resource.str() + "' is under maintenance during " +
+                         detail::window_text(maintenance);
       }
     }
 
@@ -242,24 +321,28 @@ detail::Assessment ReservationCoordinator::Impl::assess_locked(const Reservation
   if (stale_path) {
     assessment.outcome = AdmissionOutcome::kStalePathAuthority;
     assessment.reason = ApplicabilityReason::kPathGenerationChanged;
-    assessment.explanation = "STALE_PATH_AUTHORITY: " + first_problem;
+    assessment.explanation = "STALE_PATH_AUTHORITY: " + path_problem;
+    bound_explanation(assessment.explanation, max_explanation);
     return assessment;
   }
   if (stale) {
     assessment.outcome = AdmissionOutcome::kStaleResource;
     assessment.reason = reason;
-    assessment.explanation = "STALE_RESOURCE: " + first_problem;
+    assessment.explanation = "STALE_RESOURCE: " + stale_problem;
+    bound_explanation(assessment.explanation, max_explanation);
     return assessment;
   }
   if (policy_rejected) {
     assessment.outcome = AdmissionOutcome::kPolicyRejected;
-    assessment.reason = reason;
-    assessment.explanation = "POLICY_REJECTED: " + first_problem;
+    assessment.reason = ApplicabilityReason::kMaintenanceWindowAdded;
+    assessment.explanation = "POLICY_REJECTED: " + policy_problem;
+    bound_explanation(assessment.explanation, max_explanation);
     return assessment;
   }
   if (emergency) {
     assessment.outcome = AdmissionOutcome::kEmergencyOvercommit;
-    assessment.explanation = "EMERGENCY_OVERCOMMIT: " + first_problem;
+    assessment.explanation = "EMERGENCY_OVERCOMMIT: " + emergency_problem;
+    bound_explanation(assessment.explanation, max_explanation);
     return assessment;
   }
   if (short_capacity) {
@@ -304,7 +387,7 @@ detail::Assessment ReservationCoordinator::Impl::assess_locked(const Reservation
     if (assessment.conflicts.truncated) {
       text += " (conflict set truncated)";
     }
-    if (text.size() > max_explanation) text.resize(max_explanation);
+    bound_explanation(text, max_explanation);
     assessment.explanation = std::move(text);
     return assessment;
   }
@@ -320,7 +403,7 @@ detail::Assessment ReservationCoordinator::Impl::assess_locked(const Reservation
             " after=" + format_bandwidth(delta.committed_peak_after) +
             " remaining=" + format_bandwidth(delta.remaining_after);
   }
-  if (text.size() > max_explanation) text.resize(max_explanation);
+  bound_explanation(text, max_explanation);
   assessment.explanation = std::move(text);
   return assessment;
 }
@@ -340,6 +423,16 @@ std::vector<IndexEntry> ReservationCoordinator::Impl::preemption_candidates_lock
     if (!(cls < requester)) continue;
     if (cls == GuaranteeClass::kGuaranteed && !policy.allow_recall_guaranteed) continue;
     if (cls == GuaranteeClass::kProtected && !policy.allow_recall_protected) continue;
+    if (cls == GuaranteeClass::kProtected) {
+      // Preemption is a recall, so the policy that governs the victim decides,
+      // not only the policy of the request that wants its capacity.
+      const ReservationRecord* victim =
+          find_record_const_locked(entry.id, ReservationGeneration(entry.holder_generation));
+      if (victim == nullptr) continue;
+      const PolicyRecord* governing = policies.current(victim->authority.policy);
+      const bool recallable = governing == nullptr || governing->allow_recall_protected;
+      if (!recallable && !victim->terms.recall_permitted) continue;
+    }
     candidates.push_back(entry);
   }
   std::sort(candidates.begin(), candidates.end(), [](const IndexEntry& a, const IndexEntry& b) {
@@ -353,6 +446,91 @@ std::vector<IndexEntry> ReservationCoordinator::Impl::preemption_candidates_lock
                                }),
                    candidates.end());
   return candidates;
+}
+
+bool ReservationCoordinator::Impl::plan_preemption_locked(
+    const ReservationTerms& terms, const detail::ResolvedBinding& binding, const PolicyRecord& policy,
+    const std::vector<Interval>& windows, const ReservationId& self, Timestamp now, Suspension& suspension,
+    std::vector<IndexEntry>& victims, std::vector<detail::Assessment>& evaluations) {
+  victims.clear();
+  for (;;) {
+    evaluations.clear();
+    detail::Assessment failing;
+    for (const Interval& window : windows) {
+      ReservationTerms shifted = terms;
+      shifted.interval = window;
+      detail::Assessment evaluation = assess_locked(shifted, binding, policy, now, policy.max_conflict_set,
+                                                    policy.max_explanation_bytes);
+      if (evaluation.outcome != AdmissionOutcome::kCommittable) {
+        failing = std::move(evaluation);
+        break;
+      }
+      evaluations.push_back(std::move(evaluation));
+    }
+    if (evaluations.size() == windows.size()) return true;
+    // Displacing somebody helps against a shortage only, and only a reservation
+    // that holds the short resource at an instant that does not close.
+    bool displaced = false;
+    if (failing.outcome == AdmissionOutcome::kInsufficientCapacity &&
+        victims.size() < policy.max_preemption_victims) {
+      for (const CapabilityDelta& delta : failing.deltas) {
+        const std::int64_t limit =
+            delta.committable_ceiling.bps + (policy.allow_overcommit ? policy.overcommit_allowance.bps : 0);
+        if (delta.committed_peak_after.bps <= limit) continue;
+        for (const IndexEntry& candidate :
+             preemption_candidates_locked(delta.resource, delta.window, terms.guarantee, policy, self)) {
+          const Interval shared{std::max(candidate.interval.start, delta.window.start),
+                                std::min(candidate.interval.end, delta.window.end)};
+          if (index.peak_combined(delta.resource, shared).bps + terms.amount.bps <= limit) continue;
+          const ReservationRecord* victim =
+              find_record_locked(candidate.id, ReservationGeneration(candidate.holder_generation));
+          if (victim == nullptr) continue;
+          Status suspended = suspension.suspend(*victim);
+          if (!suspended) continue;
+          victims.push_back(candidate);
+          displaced = true;
+          break;
+        }
+        break;  // The first short resource must close; without a victim there is no plan.
+      }
+    }
+    if (!displaced) {
+      victims.clear();
+      evaluations.clear();
+      return false;
+    }
+  }
+}
+
+Status ReservationCoordinator::Impl::admit_claimant_locked(const ReservationTerms& terms, bool dry_run,
+                                                           Timestamp now) {
+  auto fence = fenced_claimants.find(terms.claimant);
+  if (fence != fenced_claimants.end()) {
+    return make_error(ErrorCode::kFencedClaimant,
+                      "claimant is fenced: " + sanitize_reason(fence->second.reason));
+  }
+  if (!dry_run) return ensure_claimant_locked(terms.claimant, terms.claimant_generation, now);
+  auto registered = claimants.find(terms.claimant);
+  if (registered != claimants.end() && terms.claimant_generation < registered->second) {
+    return make_error(ErrorCode::kFencedClaimant,
+                      "claimant generation " + to_string(terms.claimant_generation) +
+                          " is stale; the registered generation is " + to_string(registered->second));
+  }
+  return {};
+}
+
+Status ReservationCoordinator::Impl::record_overcommit_locked(const detail::ResolvedBinding& binding,
+                                                              const PolicyRecord& policy, Timestamp now) {
+  if (!policy.allow_overcommit) return {};
+  const Interval horizon{Timestamp{0}, Timestamp{kMaxTimestampNs}};
+  for (const ResourceRef& ref : binding.resources) {
+    const CapacityLedger::Entry* entry = ledger.find(ref.resource);
+    if (entry == nullptr || entry->withdrawn) continue;
+    if (!(entry->capacity.committable_ceiling() < index.peak_combined(ref.resource, horizon))) continue;
+    Status detected = detect_overcommit_locked(ref.resource, now);
+    if (!detected) return detected;
+  }
+  return {};
 }
 
 // ---------------------------------------------------------------------------
@@ -387,7 +565,7 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
     return make_error(ErrorCode::kAuthorityRequired,
                       "request claimant identity does not match the reservation claimant");
   }
-  Status claimant_ok = ensure_claimant_locked(terms.claimant, terms.claimant_generation, now);
+  Status claimant_ok = admit_claimant_locked(terms, dry_run, now);
   if (!claimant_ok) return claimant_ok.error();
   Status reconciled = reconcile_locked(now);
   if (!reconciled) return reconciled.error();
@@ -395,31 +573,14 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
   std::string policy_note;
   const PolicyRecord& policy = policy_for_locked(terms.policy, &policy_note);
 
-  if (!policy.allow_past_start && terms.interval.start < now) {
-    return make_error(ErrorCode::kPolicyRejected,
-                      "policy '" + policy.name.str() + "' forbids a reservation that starts in the past");
-  }
-  if (policy.max_future_horizon.ns > 0 && terms.interval.start.ns - now.ns > policy.max_future_horizon.ns) {
-    return make_error(ErrorCode::kPolicyRejected,
-                      "requested start is beyond the policy future horizon");
-  }
-  if (policy.minimum_reservation_amount.bps > 0 &&
-      terms.amount.bps < policy.minimum_reservation_amount.bps) {
-    return make_error(ErrorCode::kPolicyRejected, "requested amount is below the policy minimum");
-  }
-  if (policy.max_extra_headroom.bps > 0 && terms.headroom_requirement.bps > policy.max_extra_headroom.bps) {
-    return make_error(ErrorCode::kPolicyRejected, "requested headroom exceeds the policy allowance");
-  }
-  if (terms.recurrence.enabled && terms.recurrence.count > policy.max_series_members) {
-    return make_error(ErrorCode::kPolicyRejected, "recurrence series exceeds the policy member bound");
-  }
-
   const ReservationId id =
       requested_id.is_nil() ? derive_series_id(terms.claimant, context.attempt, 1) : requested_id;
   const ReservationSeriesId series_id =
       terms.recurrence.enabled ? derive_series_id(terms.claimant, context.attempt, 2) : ReservationSeriesId{};
   const Identity128 fingerprint = request_fingerprint(terms, id, consume_holds);
 
+  // Idempotency comes before the policy bounds: a retry must observe its own
+  // durable outcome even when the interval has opened or the policy moved since.
   if (detail::AttemptRecord* previous = find_attempt_locked(context.attempt)) {
     if (!(previous->fingerprint == fingerprint)) {
       return make_error(ErrorCode::kConflict,
@@ -440,11 +601,23 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
           }
         }
       }
+    } else if (const ReservationRecord* archived =
+                   find_archived(retired, previous->reservation, previous->generation)) {
+      replay.record = *archived;
     }
     if (!policy_note.empty()) {
       replay.report.explanation += " | " + policy_note;
     }
     return replay;
+  }
+
+  if (!policy.allow_past_start && terms.interval.start < now) return past_start_error(policy);
+  Status horizon_ok = check_policy_horizon(terms.interval.start, policy, now);
+  if (!horizon_ok) return horizon_ok.error();
+  Status bounds_ok = check_policy_terms(terms, policy);
+  if (!bounds_ok) return bounds_ok.error();
+  if (terms.recurrence.enabled && terms.recurrence.count > policy.max_series_members) {
+    return make_error(ErrorCode::kPolicyRejected, "recurrence series exceeds the policy member bound");
   }
 
   // A reservation identity owns exactly one authoritative definition. Accepting
@@ -464,7 +637,10 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
       }
     }
   }
-  if (!dry_run && live_count >= config.max_live_reservations) {
+  const std::size_t requested_members =
+      terms.recurrence.enabled ? static_cast<std::size_t>(terms.recurrence.count) : 1;
+  if (!dry_run && (live_count >= config.max_live_reservations ||
+                   requested_members > config.max_live_reservations - live_count)) {
     return make_error(ErrorCode::kResourceExhausted,
                       "the coordinator live-reservation bound has been reached");
   }
@@ -475,6 +651,9 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
       expand_series(terms.interval, terms.recurrence, policy.max_series_members);
   if (!expanded) return expanded.error();
   const std::vector<Interval>& intervals = expanded.value();
+  // Every member is an ordinary reservation, so the horizon holds for the last one too.
+  Status last_ok = check_policy_horizon(intervals.back().start, policy, now);
+  if (!last_ok) return last_ok.error();
 
   Suspension suspension(*this);
   for (const HoldId& hold_id : consume_holds) {
@@ -493,7 +672,6 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
   detail::Assessment failure;
   bool committable = true;
   std::vector<detail::Assessment> evaluations;
-  std::size_t failing_member = 0;
   for (std::size_t i = 0; i < intervals.size(); ++i) {
     ReservationTerms shifted = terms;
     shifted.interval = intervals[i];
@@ -501,7 +679,6 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
                                                   policy.max_conflict_set, policy.max_explanation_bytes);
     if (evaluation.outcome != AdmissionOutcome::kCommittable) {
       failure = evaluation;
-      failing_member = i;
       committable = false;
       break;
     }
@@ -510,43 +687,9 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
 
   std::vector<IndexEntry> victims;
   if (!committable && policy.allow_preemption_on_commit && config.enable_preemption &&
-      !(terms.interval.start < now) && policy.max_preemption_victims > 0) {
-    for (const ResourceRef& ref : binding.value().resources) {
-      if (victims.size() >= policy.max_preemption_victims) break;
-      const std::vector<IndexEntry> candidates = preemption_candidates_locked(
-          ref.resource, intervals[failing_member], terms.guarantee, policy, id);
-      for (const IndexEntry& candidate : candidates) {
-        if (victims.size() >= policy.max_preemption_victims) break;
-        ReservationRecord* victim =
-            find_record_locked(candidate.id, ReservationGeneration(candidate.holder_generation));
-        if (victim == nullptr) continue;
-        Status suspended = suspension.suspend(*victim);
-        if (!suspended) continue;
-        victims.push_back(candidate);
-        bool all_committable = true;
-        std::vector<detail::Assessment> retry;
-        for (const Interval& window : intervals) {
-          ReservationTerms shifted = terms;
-          shifted.interval = window;
-          detail::Assessment evaluation = assess_locked(shifted, binding.value(), policy, now,
-                                                        policy.max_conflict_set, policy.max_explanation_bytes);
-          if (evaluation.outcome != AdmissionOutcome::kCommittable) {
-            all_committable = false;
-            break;
-          }
-          retry.push_back(evaluation);
-        }
-        if (all_committable) {
-          evaluations = std::move(retry);
-          committable = true;
-          break;
-        }
-      }
-      if (committable) break;
-    }
-    if (!committable) {
-      victims.clear();
-    }
+      !(terms.interval.start < now)) {
+    committable = plan_preemption_locked(terms, binding.value(), policy, intervals, id, now, suspension,
+                                         victims, evaluations);
   }
 
   if (!committable) {
@@ -558,6 +701,7 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
     }
     if (!policy_note.empty()) {
       failure.explanation += " | " + policy_note;
+      bound_explanation(failure.explanation, policy.max_explanation_bytes);
     }
     // The refusal itself is durable: a retry of the same attempt must observe
     // the same outcome instead of re-evaluating against changed capacity.
@@ -597,16 +741,8 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
   if (!policy_note.empty()) {
     accepted.explanation += " | " + policy_note;
   }
-  accepted.victims.clear();
-  accepted.victim_generations.clear();
-  for (const IndexEntry& victim : victims) {
-    accepted.victims.push_back(victim.id);
-    accepted.victim_generations.push_back(ReservationGeneration(victim.holder_generation));
-  }
-  accepted.preemption_planned = !victims.empty();
-  if (!victims.empty()) {
-    accepted.explanation += " | preemption victims=" + to_decimal(victims.size());
-  }
+  note_victims(accepted, victims);
+  bound_explanation(accepted.explanation, policy.max_explanation_bytes);
 
   if (dry_run) {
     CommitResult preview;
@@ -631,14 +767,14 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
   authority.resources = binding.value().resources;
   authority.failure_domains = binding.value().failure_domains;
 
-  auto make_record = [&](const ReservationId& record_id, const Interval& window, SeriesIndex index,
+  auto make_record = [&](const ReservationId& record_id, const Interval& window, SeriesIndex position,
                          bool is_member) {
     ReservationRecord record;
     record.id = record_id;
     record.generation = ReservationGeneration(1);
     record.series_member = is_member;
     record.series = series_id;
-    record.series_index = index;
+    record.series_index = position;
     record.terms = terms;
     record.terms.interval = window;
     record.authority = authority;
@@ -695,15 +831,7 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
     ReservationRecord* record =
         find_record_locked(victim.id, ReservationGeneration(victim.holder_generation));
     if (record == nullptr) continue;
-    codec::StateMutation companion;
-    companion.id = record->id;
-    companion.generation = record->generation;
-    companion.from_state = record->state;
-    companion.to_state = ReservationState::kRevoked;
-    companion.at = now;
-    companion.reason = "preempted by reservation " + id.to_hex();
-    companion.provenance = provenance;
-    mutation.companions.push_back(companion);
+    mutation.companions.push_back(preemption_companion(*record, mutation.record.id, now, provenance));
   }
   mutation.has_attempt = true;
   mutation.attempt.attempt = context.attempt;
@@ -766,9 +894,16 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
     if (hold == holds.end()) continue;
     hold->second.released = true;
     hold->second.released_at = now;
-    hold->second.release_reason = "consumed by reservation " + id.to_hex();
+    hold->second.release_reason = "consumed by reservation " + mutation.record.id.to_hex();
+    released_holds.push_back(hold_id);
   }
   suspension.keep();
+  Status overcommitted = record_overcommit_locked(binding.value(), policy, now);
+  if (!overcommitted) {
+    // The commitment exists, so it is reported as one, and never silently.
+    accepted.explanation += " | the emergency overcommit state could not be recorded: " +
+                            overcommitted.error().message;
+  }
 
   ++stats.commits;
   CommitResult result;
@@ -779,12 +914,7 @@ Result<CommitResult> ReservationCoordinator::Impl::create_locked(
   result.report = to_admission_report(accepted);
   result.attempt = context.attempt;
   result.sequence = appended.value();
-  Status history = release_terminal_history_locked(now);
-  if (!history) return history.error();
-  if (store->should_compact()) {
-    Status compacted = compact_locked();
-    if (!compacted) return compacted.error();
-  }
+  housekeep_locked(now);
   return result;
 }
 
@@ -799,13 +929,13 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
   if (!valid) return valid.error();
   Status terms_ok = validate_terms(terms);
   if (!terms_ok) return terms_ok.error();
-  ReservationRecord* predecessor = find_record_locked(target, target_generation);
-  if (predecessor == nullptr) {
-    return make_error(ErrorCode::kNotFound, "the reservation generation to amend does not exist");
+  if (!context.claimant.is_nil() && !(context.claimant == terms.claimant)) {
+    return make_error(ErrorCode::kAuthorityRequired,
+                      "request claimant identity does not match the reservation claimant");
   }
   // Idempotency is evaluated before state legality: a retried amendment must
   // observe its own durable outcome even though the predecessor it targeted is
-  // now SUPERSEDED.
+  // now SUPERSEDED or already archived.
   const Identity128 fingerprint = amendment_fingerprint(target, target_generation, terms);
   if (detail::AttemptRecord* previous = find_attempt_locked(context.attempt)) {
     if (!(previous->fingerprint == fingerprint)) {
@@ -815,8 +945,16 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
     ++stats.replayed_attempts;
     AmendmentResult replay;
     replay.replayed = true;
-    replay.predecessor = *predecessor;
-    if (ReservationRecord* successor = find_record_locked(previous->reservation, previous->generation)) {
+    if (const ReservationRecord* replaced = find_record_locked(target, target_generation)) {
+      replay.predecessor = *replaced;
+    } else if (const ReservationRecord* archived = find_archived(retired, target, target_generation)) {
+      replay.predecessor = *archived;
+    }
+    // A refused amendment has no successor: its attempt names the target itself.
+    ReservationRecord* successor = outcome_is_acceptance(previous->outcome)
+                                       ? find_record_locked(previous->reservation, previous->generation)
+                                       : nullptr;
+    if (successor != nullptr) {
       replay.successor = *successor;
       if (successor->series_member) {
         replay.has_series = true;
@@ -830,10 +968,23 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
           }
         }
       }
+    } else if (outcome_is_acceptance(previous->outcome)) {
+      if (const ReservationRecord* archived =
+              find_archived(retired, previous->reservation, previous->generation)) {
+        replay.successor = *archived;
+      }
     }
     replay.report.outcome = previous->outcome;
     replay.report.explanation = "IDEMPOTENT_REPLAY: amendment attempt already durable";
     return replay;
+  }
+  // Elapsed time is reconciled before the state is judged: a commitment that
+  // expired or was recalled in the meantime must not be revived.
+  Status reconciled = reconcile_locked(now);
+  if (!reconciled) return reconciled.error();
+  ReservationRecord* predecessor = find_record_locked(target, target_generation);
+  if (predecessor == nullptr) {
+    return make_error(ErrorCode::kNotFound, "the reservation generation to amend does not exist");
   }
   if (is_terminal(predecessor->state)) {
     return make_error(ErrorCode::kIllegalTransition,
@@ -846,20 +997,26 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
   if (terms.claimant_generation < predecessor->terms.claimant_generation) {
     return make_error(ErrorCode::kFencedClaimant, "the amendment carries a stale claimant generation");
   }
-  Status claimant_ok = ensure_claimant_locked(terms.claimant, terms.claimant_generation, now);
+  Status claimant_ok = admit_claimant_locked(terms, dry_run, now);
   if (!claimant_ok) return claimant_ok.error();
-  Status reconciled = reconcile_locked(now);
-  if (!reconciled) return reconciled.error();
 
   const bool series_amendment = predecessor->series_member;
   std::string policy_note;
   const PolicyRecord& policy = policy_for_locked(terms.policy, &policy_note);
+  Status bounds_ok = check_policy_terms(terms, policy);
+  if (!bounds_ok) return bounds_ok.error();
   Result<detail::ResolvedBinding> binding = resolve_binding_locked(terms);
   if (!binding) return binding.error();
   Result<std::vector<Interval>> expanded =
       expand_series(terms.interval, terms.recurrence, policy.max_series_members);
   if (!expanded) return expanded.error();
   const std::vector<Interval>& intervals = expanded.value();
+  if (!series_amendment && intervals.size() > 1) {
+    return make_error(ErrorCode::kUnsupported,
+                      "a single reservation cannot be amended into a recurrence series");
+  }
+  Status horizon_ok = check_policy_horizon(intervals.back().start, policy, now);
+  if (!horizon_ok) return horizon_ok.error();
 
   // The predecessor stops consuming capacity for the duration of the
   // evaluation. The suspension is purely in memory and is restored on any
@@ -886,10 +1043,48 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
     if (!suspended) return suspended.error();
   }
 
+  // The members to commit, by index. A member that already ended with exactly
+  // this interval stays history: it is neither revived nor committed again.
+  std::vector<std::size_t> positions;
+  std::vector<Interval> windows;
+  for (std::size_t i = 0; i < intervals.size(); ++i) {
+    const Interval& window = intervals[i];
+    const bool elapsed = !(now < window.end);
+    if (series_amendment && elapsed) {
+      const ReservationId member_id =
+          derive_member_id(predecessor->series, SeriesIndex(static_cast<std::uint64_t>(i)));
+      const ReservationRecord* ended = current_record_locked(member_id);
+      if (ended == nullptr) {
+        auto archived = retired.find(member_id);
+        if (archived != retired.end()) ended = &archived->second;
+      }
+      if (ended != nullptr && is_terminal(ended->state) && ended->terms.interval == window) continue;
+    }
+    if (!policy.allow_past_start && window.start < now) {
+      // An open window may be kept; only a start that is new lies in the past.
+      const bool keeps_start =
+          std::any_of(superseded.begin(), superseded.end(), [&](const ReservationRecord& previous) {
+            return previous.terms.interval.start == window.start;
+          });
+      if (elapsed || !keeps_start) return past_start_error(policy);
+    }
+    positions.push_back(i);
+    windows.push_back(window);
+  }
+  if (windows.empty()) {
+    return make_error(ErrorCode::kInvalidInterval, "every member of the amended series has already ended");
+  }
+  if (!dry_run && windows.size() > superseded.size() &&
+      (live_count >= config.max_live_reservations ||
+       windows.size() - superseded.size() > config.max_live_reservations - live_count)) {
+    return make_error(ErrorCode::kResourceExhausted,
+                      "the coordinator live-reservation bound has been reached");
+  }
+
   detail::Assessment failure;
   bool committable = true;
   std::vector<detail::Assessment> evaluations;
-  for (const Interval& window : intervals) {
+  for (const Interval& window : windows) {
     ReservationTerms shifted = terms;
     shifted.interval = window;
     detail::Assessment evaluation = assess_locked(shifted, binding.value(), policy, now,
@@ -900,6 +1095,12 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
       break;
     }
     evaluations.push_back(evaluation);
+  }
+  // An amendment displaces weaker reservations under the same rule as a commit.
+  std::vector<IndexEntry> victims;
+  if (!committable && policy.allow_preemption_on_commit && config.enable_preemption) {
+    committable = plan_preemption_locked(terms, binding.value(), policy, windows, predecessor->id, now,
+                                         suspension, victims, evaluations);
   }
   if (!committable) {
     if (dry_run) {
@@ -938,6 +1139,8 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
 
   detail::Assessment accepted = evaluations.front();
   if (!policy_note.empty()) accepted.explanation += " | " + policy_note;
+  note_victims(accepted, victims);
+  bound_explanation(accepted.explanation, policy.max_explanation_bytes);
   if (dry_run) {
     AmendmentResult preview;
     preview.predecessor = *predecessor;
@@ -967,6 +1170,7 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
     record.terms = terms;
     record.terms.interval = window;
     record.authority = authority;
+    record.authority.reservation_generation = record.generation;
     record.predecessor = previous.id;
     record.predecessor_generation = previous.generation;
     record.applicability = Applicability::kCurrent;
@@ -987,7 +1191,7 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
   std::vector<ReservationRecord> successors;
 
   if (!series_amendment) {
-    mutation.record = make_successor(*predecessor, intervals.front());
+    mutation.record = make_successor(*predecessor, windows.front());
     mutation.supersede_record = true;
     successors.push_back(mutation.record);
     mutation.has_edge = true;
@@ -1009,39 +1213,44 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
     // (stable) series identity and the member index, so member N of the old
     // generation and member N of the new generation are the same reservation
     // identity at successive generations.
-    std::size_t target_index = 0;
-    bool target_found = false;
-    for (std::size_t i = 0; i < superseded.size(); ++i) {
-      if (superseded[i].id == predecessor->id) {
-        target_index = i;
-        target_found = true;
-        break;
-      }
-    }
-    if (!target_found) {
-      return make_error(ErrorCode::kCorrupt, "the amended member is not part of its own series");
-    }
-    for (std::size_t i = 0; i < intervals.size(); ++i) {
+    for (std::size_t i = 0; i < windows.size(); ++i) {
+      const SeriesIndex position(static_cast<std::uint64_t>(positions[i]));
+      const ReservationId member_id = derive_member_id(predecessor->series, position);
+      const auto replaced =
+          std::find_if(superseded.begin(), superseded.end(),
+                       [&](const ReservationRecord& previous) { return previous.id == member_id; });
       ReservationRecord member;
-      if (i < superseded.size()) {
-        member = make_successor(superseded[i], intervals[i]);
+      if (replaced != superseded.end()) {
+        member = make_successor(*replaced, windows[i]);
       } else {
-        member = make_successor(*predecessor, intervals[i]);
-        member.id = derive_member_id(predecessor->series, SeriesIndex(static_cast<std::uint64_t>(i)));
-        member.generation = ReservationGeneration(1);
+        // No live member carries this index: it is new, or it ended earlier and
+        // its history stays as it is. A generation is never used twice.
+        member = make_successor(*predecessor, windows[i]);
+        member.id = member_id;
+        auto used = current_generation.find(member_id);
+        member.generation =
+            ReservationGeneration(used == current_generation.end() ? 1 : used->second.value() + 1);
+        member.authority.reservation_generation = member.generation;
+        member.declared_at = now;
         member.predecessor = ReservationId{};
         member.predecessor_generation = ReservationGeneration(0);
       }
       member.series_member = true;
       member.series = predecessor->series;
-      member.series_index = SeriesIndex(static_cast<std::uint64_t>(i));
+      member.series_index = position;
       successors.push_back(member);
     }
-    mutation.record = successors[target_index];
+    // The amended member's own successor leads the record. When the new series
+    // has no member of that identity, the first member leads instead.
+    std::size_t leading = 0;
     for (std::size_t i = 0; i < successors.size(); ++i) {
-      if (i != target_index) mutation.members.push_back(successors[i]);
+      if (successors[i].id == predecessor->id) leading = i;
     }
-    mutation.supersede_record = true;
+    mutation.record = successors[leading];
+    for (std::size_t i = 0; i < successors.size(); ++i) {
+      if (i != leading) mutation.members.push_back(successors[i]);
+    }
+    mutation.supersede_record = !mutation.record.predecessor.is_nil();
     mutation.has_edge = true;
     mutation.edge.predecessor = predecessor->id;
     mutation.edge.predecessor_generation = predecessor->generation;
@@ -1053,7 +1262,7 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
     // Every other superseded member is retired by a companion mutation carried
     // in the same durable record, so replay reconstructs the same lineage.
     for (std::size_t i = 0; i < superseded.size(); ++i) {
-      if (superseded[i].id == predecessor->id) continue;
+      if (mutation.supersede_record && superseded[i].id == mutation.record.predecessor) continue;
       codec::StateMutation companion;
       companion.id = superseded[i].id;
       companion.generation = superseded[i].generation;
@@ -1079,13 +1288,20 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
     series.members.clear();
     series.last_provenance = provenance;
     series.sequence = predicted;
-    for (const ReservationRecord& successor : successors) {
-      series.members.push_back(successor.id);
+    for (std::size_t i = 0; i < intervals.size(); ++i) {
+      series.members.push_back(
+          derive_member_id(predecessor->series, SeriesIndex(static_cast<std::uint64_t>(i))));
     }
     mutation.has_series = true;
     mutation.series = series;
   }
 
+  for (const IndexEntry& entry : victims) {
+    const ReservationRecord* victim =
+        find_record_locked(entry.id, ReservationGeneration(entry.holder_generation));
+    if (victim == nullptr) continue;
+    mutation.companions.push_back(preemption_companion(*victim, mutation.record.id, now, provenance));
+  }
   mutation.has_attempt = true;
   mutation.attempt.attempt = context.attempt;
   mutation.attempt.fingerprint = fingerprint;
@@ -1105,6 +1321,16 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
     return make_error(ErrorCode::kInternal, "durable sequence prediction disagrees with the journal");
   }
 
+  for (const codec::StateMutation& companion : mutation.companions) {
+    if (companion.to_state != ReservationState::kRevoked) continue;
+    ReservationRecord* victim = find_record_locked(companion.id, companion.generation);
+    if (victim == nullptr) continue;
+    set_state_locked(*victim, companion.to_state, companion.at, companion.reason, companion.provenance);
+    Status erased = sync_index_locked(*victim);
+    if (!erased) return erased.error();
+    sync_queues_locked(*victim);
+    ++stats.recalls;
+  }
   for (const ReservationRecord& previous : superseded) {
     ReservationRecord* record = find_record_locked(previous.id, previous.generation);
     if (record == nullptr) continue;
@@ -1140,6 +1366,12 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
   attempt_record.at = now;
   remember_attempt_locked(attempt_record);
   suspension.keep();
+  Status overcommitted = record_overcommit_locked(binding.value(), policy, now);
+  if (!overcommitted) {
+    // The commitment exists, so it is reported as one, and never silently.
+    accepted.explanation += " | the emergency overcommit state could not be recorded: " +
+                            overcommitted.error().message;
+  }
   ++stats.amendments;
 
   AmendmentResult result;
@@ -1149,12 +1381,7 @@ Result<AmendmentResult> ReservationCoordinator::Impl::amend_locked(
   result.series = mutation.series;
   result.members = successors;
   result.report = to_admission_report(accepted);
-  Status history = release_terminal_history_locked(now);
-  if (!history) return history.error();
-  if (store->should_compact()) {
-    Status compacted = compact_locked();
-    if (!compacted) return compacted.error();
-  }
+  housekeep_locked(now);
   return result;
 }
 
@@ -1181,8 +1408,12 @@ Result<AttemptReconciliation> ReservationCoordinator::Impl::reconcile_attempt_lo
   out.reservation = record->reservation;
   out.generation = record->generation;
   out.sequence = record->sequence;
+  // The archive keeps the latest retired generation of an identity, which
+  // proves every earlier one.
+  auto archived = retired.find(record->reservation);
   out.committed = outcome_is_acceptance(record->outcome) &&
-                  find_record_locked(record->reservation, record->generation) != nullptr;
+                  (find_record_locked(record->reservation, record->generation) != nullptr ||
+                   (archived != retired.end() && !(archived->second.generation < record->generation)));
   out.note = out.committed ? "durable commit confirmed" : "durable outcome recorded without a commit";
   return out;
 }

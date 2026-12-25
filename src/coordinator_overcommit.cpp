@@ -7,6 +7,12 @@
 #include "coordinator_impl.hpp"
 
 namespace brf {
+namespace {
+
+/// Bounds the durable work of one resolution call.
+constexpr std::size_t kMaxRevocationsPerCall = 4096;
+
+}  // namespace
 
 Status ReservationCoordinator::resolve_overcommit(const codec::RequestContext& context,
                                                   const ResourceName& resource,
@@ -15,6 +21,10 @@ Status ReservationCoordinator::resolve_overcommit(const codec::RequestContext& c
   const Timestamp now = impl_->now_locked();
   Status valid = impl_->validate_context_locked(context, /*require_attempt=*/true);
   if (!valid) return valid;
+  // An elapsed commitment is no longer an obligation: it expires, it is never
+  // revoked to make room.
+  Status reconciled = impl_->reconcile_locked(now);
+  if (!reconciled) return reconciled;
   auto entry = impl_->overcommit.find(resource);
   if (entry == impl_->overcommit.end() || entry->second.resolved) {
     return make_error(ErrorCode::kNotFound, "resource '" + resource.str() +
@@ -25,68 +35,50 @@ Status ReservationCoordinator::resolve_overcommit(const codec::RequestContext& c
     return make_error(ErrorCode::kNotFound, "resource '" + resource.str() + "' is not known");
   }
   if (resolution == OvercommitResolution::kRevoke) {
-    const std::int64_t ceiling = ledger_entry->withdrawn
-                                     ? 0
-                                     : ledger_entry->capacity.committable_ceiling().bps;
+    const Bandwidth ceiling =
+        ledger_entry->withdrawn ? Bandwidth{0} : ledger_entry->capacity.committable_ceiling();
     const Interval horizon{Timestamp{0}, Timestamp{kMaxTimestampNs}};
+    // Outstanding obligations may be indexed (live generation) or unindexed (a
+    // generation that is no longer live). Both count and both are eligible
+    // victims, so they are taken from the records and never from a bounded scan.
+    std::vector<ReservationRecord*> obligations;
+    IntervalCapacityIndex outstanding;
+    for (auto& pair : impl_->records) {
+      ReservationRecord& record = pair.second;
+      if (!record.consumes()) continue;
+      const bool bound = std::any_of(record.authority.resources.begin(), record.authority.resources.end(),
+                                     [&](const ResourceRef& ref) { return ref.resource == resource; });
+      const Interval window = record.consuming_interval();
+      if (!bound || window.empty()) continue;
+      obligations.push_back(&record);
+      outstanding.add(window, record.terms.amount);
+    }
+    std::sort(obligations.begin(), obligations.end(),
+              [](const ReservationRecord* a, const ReservationRecord* b) {
+                if (a->terms.guarantee != b->terms.guarantee) return a->terms.guarantee < b->terms.guarantee;
+                if (!(a->id == b->id)) return a->id < b->id;
+                return a->generation < b->generation;
+              });
+    codec::RequestContext revoke_context = context;
+    revoke_context.reason = "overcommit resolution on " + resource.str();
     std::size_t revoked = 0;
-    for (;;) {
-      // Outstanding obligations may be indexed (live generation) or unindexed
-      // (a generation that is no longer live). Both are eligible victims.
-      std::size_t total = 0;
-      bool truncated = false;
-      const std::vector<IndexEntry> overlaps =
-          impl_->index.overlapping(resource, horizon, impl_->config.index_scan_limit,
-                                   impl_->config.index_scan_limit, &total, &truncated);
-      std::vector<IndexEntry> candidates;
-      for (const IndexEntry& candidate : overlaps) {
-        if (candidate.kind == HolderKind::kReservation) candidates.push_back(candidate);
+    for (ReservationRecord* victim : obligations) {
+      if (!(ceiling < outstanding.peak(horizon))) break;
+      if (revoked >= kMaxRevocationsPerCall) {
+        // The work per call is bounded; the state stays unresolved until the
+        // resource really closes.
+        return make_error(ErrorCode::kResourceExhausted,
+                          "resource '" + resource.str() +
+                              "' does not close yet; repeat the resolution to continue");
       }
-      for (const auto& pair : impl_->records) {
-        const ReservationRecord& record = pair.second;
-        if (!record.consumes()) continue;
-        bool bound = false;
-        bool live = true;
-        for (const ResourceRef& ref : record.authority.resources) {
-          if (ref.resource == resource) bound = true;
-          if (!impl_->ledger.is_current(ref)) live = false;
-        }
-        if (!bound || live) continue;
-        IndexEntry stale_entry;
-        stale_entry.kind = HolderKind::kReservation;
-        stale_entry.id = record.id;
-        stale_entry.holder_generation = record.generation.value();
-        stale_entry.resource = resource;
-        stale_entry.interval = record.consuming_interval();
-        stale_entry.amount = record.terms.amount;
-        stale_entry.guarantee = record.terms.guarantee;
-        stale_entry.state = record.state;
-        candidates.push_back(stale_entry);
-      }
-      if (candidates.empty()) break;
-      // Stop as soon as the resource closes.
-      IntervalCapacityIndex effective;
-      for (const IndexEntry& candidate : candidates) {
-        if (candidate.interval.empty()) continue;
-        effective.add(candidate.interval, candidate.amount);
-      }
-      if (effective.peak(horizon).bps <= ceiling) break;
-      std::sort(candidates.begin(), candidates.end(), [](const IndexEntry& a, const IndexEntry& b) {
-        if (a.guarantee != b.guarantee) return a.guarantee < b.guarantee;
-        if (!(a.id == b.id)) return a.id < b.id;
-        return a.holder_generation < b.holder_generation;
-      });
-      ReservationRecord* victim = impl_->find_record_locked(
-          candidates.front().id, ReservationGeneration(candidates.front().holder_generation));
-      if (victim == nullptr) break;
-      codec::RequestContext revoke_context = context;
-      revoke_context.reason = "overcommit resolution on " + resource.str();
+      const Interval window = victim->consuming_interval();
       Status transitioned = impl_->transition_locked(*victim, ReservationState::kRevoked, now,
                                                      revoke_context.reason, revoke_context, Timestamp{},
                                                      nullptr);
       if (!transitioned) return transitioned;
+      outstanding.remove(window, victim->terms.amount);
+      ++impl_->stats.revocations;
       ++revoked;
-      if (revoked > 4096) break;  // Bound the resolution work per call.
     }
   }
   codec::DurableRecord durable;
